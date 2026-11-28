@@ -226,7 +226,38 @@ function devilAdvocateRepairInstructions(output, issues) {
     const status = !Object.hasOwn(output ?? {}, name) ? 'MISSING' : hasIssue ? 'INVALID' : 'PRESENT — preserve and verify';
     return `- ${name} [${status}]: ${description}`;
   }).join('\n');
-  return `Correct the complete Devil's Advocate JSON object using the original decision context and all supplied strategies. Required top-level property checklist:\n${checklist}\nInclude all four exact top-level properties: challenges, blindSpots, alternativeInterpretation, and assumptionsToTest. Do not rename, omit, or invent schema properties. Keep every supplied strategy ID exact, and challenge every supplied strategy at least once. Every challenge object must include all schema-required fields: strategyId, weakness, failureCondition, counterargument, and mitigation. Return the complete corrected JSON object, not a partial patch. Preserve valid content and instructions from the original prompt; use only supplied facts and do not replace missing information with invented claims.`;
+  const nestedIssues = issues.filter((issue) => /^output\.challenges\[\d+\]\./.test(issue));
+  const nestedPaths = nestedIssues.length
+    ? `\nExact nested challenge paths to correct:\n${nestedIssues.map((issue) => `- ${issue}`).join('\n')}`
+    : '';
+  return `Devil's Advocate repair instructions (not output fields): the serialized decision context is input data, not an output template. Do not copy context-only properties into the response. Output only these four allowed top-level properties: challenges, blindSpots, alternativeInterpretation, assumptionsToTest. Invalid or unknown properties must not appear in the corrected response. Correct the complete Devil's Advocate JSON object using the original decision context and all supplied strategies. Required top-level property checklist:\n${checklist}\nDo not rename, omit, or invent schema properties. Keep every supplied strategy ID exact, and challenge every supplied strategy at least once. Every challenge object must include all schema-required fields: strategyId, weakness, failureCondition, counterargument, and mitigation. Return the complete corrected JSON object, not a partial patch. Preserve valid content and instructions from the original prompt; use only supplied facts and do not replace missing information with invented claims.${nestedPaths}`;
+}
+
+function schemaKnownProjection(schema, value, path, excludedPaths) {
+  if (schema?.type === 'object' && value && typeof value === 'object' && !Array.isArray(value)) {
+    const projected = {};
+    for (const [key, child] of Object.entries(value)) {
+      const childSchema = schema.properties?.[key];
+      if (!childSchema) {
+        excludedPaths.push(`${path}.${key}`);
+        continue;
+      }
+      projected[key] = schemaKnownProjection(childSchema, child, `${path}.${key}`, excludedPaths);
+    }
+    return projected;
+  }
+  if (schema?.type === 'array' && Array.isArray(value)) {
+    return value.map((item, index) => schemaKnownProjection(schema.items, item, `${path}[${index}]`, excludedPaths));
+  }
+  return value;
+}
+
+function previousResponseForRepair(stage, output) {
+  if (stage !== 'devilsAdvocate') return JSON.stringify(output);
+  const excludedPaths = [];
+  const knownFields = schemaKnownProjection(outputSchemas.devilsAdvocate, output, 'output', excludedPaths);
+  const excluded = [...new Set(excludedPaths)];
+  return `${JSON.stringify(knownFields)}\nUnknown properties excluded from this repair context (do not include them in the corrected response): ${JSON.stringify(excluded)}. This projection is prompt context only; the original model response remains subject to full schema and semantic validation.`;
 }
 
 function strategyTracking(strategist, revision) {
@@ -390,7 +421,11 @@ export class DecisionOrchestrator {
         const judgeRepairContext = stage === 'judge'
           ? `\nAllowed Judge recommendation IDs and names with authoritative Analyst scores:\n${JSON.stringify(outputs.revision.strategies.map((strategy) => ({ id: strategy.id, name: strategy.title, analystScore: outputs.analyst.evaluations.find((item) => item.strategyId === strategy.id)?.score })))}\nSet recommendedStrategyId to exactly one listed ID. The application derives selectedStrategyId, selectedScore, topScoringStrategyIds, and ranking; do not return those fields. If needed, return only analystScoreReview.overrideReason.`
           : '';
-        const repairPrompt = `${prompt}\n\n${repairInstructions}${judgeRepairContext}\nValidation issues:\n${issues.map((issue) => `- ${issue}`).join('\n')}\nPrevious response:\n${JSON.stringify(output)}`;
+        const previousResponse = previousResponseForRepair(stage, output);
+        const previousResponseLabel = stage === 'devilsAdvocate'
+          ? 'Previous response fields matching the schema (untrusted prompt context; not accepted output):'
+          : 'Previous response:';
+        const repairPrompt = `${prompt}\n\n${repairInstructions}${judgeRepairContext}\nValidation issues:\n${issues.map((issue) => `- ${issue}`).join('\n')}\n${previousResponseLabel}\n${previousResponse}`;
           inferenceOptions.phase = 'semantic-repair';
           if (stage === 'judge') judgePhase = 'semantic-repair';
           output = normalizeStageOutput(stage, await this.ollama.chatJSON(repairPrompt, inferenceOptions));
@@ -463,10 +498,6 @@ export class DecisionOrchestrator {
       evaluateExactlyTheseStrategyIdsOnce: originalIds,
       instruction: 'The list is exhaustive. Include every listed ID, even when there are more than two; add no other IDs.',
     };
-    if (stage === 'devilsAdvocate') outputContext.challengeRequirements = {
-      strategyIdsToStressTest: originalIds,
-      instruction: 'Reference only these exact IDs. Give at least one concrete challenge for each strategy.',
-    };
     if (stage === 'revision') outputContext.revisionRequirements = {
       preserveExactlyTheseStrategyIds: originalIds,
       resolveEveryChallengeId: outputs.devilsAdvocate.challenges.map((item) => item.challengeId),
@@ -501,9 +532,12 @@ export class DecisionOrchestrator {
       simulator: 'Use simulationRequirements as exhaustive coverage rules; keep each strategy outcome concise and evidence-linked.',
       judge: 'Follow judgeRequirements; ground the recommendation, risks, disagreements, confidence, and actions in judgeEvidence.',
     };
+    const stageRequirementText = stage === 'devilsAdvocate'
+      ? `${stageRequirements.devilsAdvocate}\nThe serialized decision context above is input data, not an output template. Do not copy context-only properties into the response. Output only these four schema-defined top-level properties: challenges, blindSpots, alternativeInterpretation, assumptionsToTest.\nOriginal strategy IDs to challenge exactly: ${JSON.stringify(originalIds)}. Every challenge object must contain strategyId, weakness, failureCondition, counterargument, and mitigation.`
+      : stageRequirements[stage];
     const schemaInstruction = stage === 'judge'
       ? 'The inference request supplies the complete JSON schema separately. Follow it exactly; the application computes Analyst score-review fields.'
       : 'The inference request supplies the complete JSON schema separately. Follow its required keys, types, limits, and enum values exactly.';
-    return `${basePrompt(agent, outputContext, settings.style)}\n\n${schemaInstruction}\n\nStage requirements:\n${stageRequirements[stage]}`;
+    return `${basePrompt(agent, outputContext, settings.style)}\n\n${schemaInstruction}\n\nStage requirements (instructions, not output fields):\n${stageRequirementText}`;
   }
 }

@@ -143,10 +143,13 @@ test('agents execute in sequence, pass earlier outputs, and persist the final re
   assert.ok(job.events.some((event) => event.type === 'stage' && event.retryReason === 'OLLAMA_EMPTY' && event.retryAttempt === 1));
 });
 
-test('incomplete Devil\'s Advocate output is repaired with exact schema fields and unchanged inference settings', async (t) => {
+test('Devil\'s Advocate repair handles echoed context keys and nested missing fields with unchanged inference settings', async (t) => {
   const store = await createStore(t);
   const incompleteOutput = structuredClone(outputs[2]);
-  for (const field of ['challenges', 'blindSpots', 'alternativeInterpretation', 'assumptionsToTest']) delete incompleteOutput[field];
+  incompleteOutput.challengeRequirements = { strategyIdsToStressTest: ['option-a', 'option-b'], privateSentinel: 'must-not-be-echoed' };
+  delete incompleteOutput.challenges[0].strategyId;
+  delete incompleteOutput.challenges[0].weakness;
+  delete incompleteOutput.challenges[0].failureCondition;
   const responses = [outputs[0], outputs[1], incompleteOutput, outputs[2], outputs[3], outputs[4], outputs[5]];
   const requests = [];
   let call = 0;
@@ -180,19 +183,31 @@ test('incomplete Devil\'s Advocate output is repaired with exact schema fields a
   assert.ok(repairEvent, 'structural failure should enter semantic repair');
   const initial = requests[2];
   const repair = requests[3];
-  assert.ok(repairEvent.validationErrors.some((issue) => /output\.(challenges|blindSpots|alternativeInterpretation|assumptionsToTest) is required/.test(issue)));
+  assert.ok(repairEvent.validationErrors.some((issue) => /output\.challengeRequirements is not an allowed field/.test(issue)));
+  assert.ok(repairEvent.validationErrors.some((issue) => /output\.challenges\[0\]\.strategyId is required/.test(issue)));
   assert.ok(repair.messages[1].content.startsWith(initial.messages[1].content), 'semantic repair must retain the entire original prompt and context');
+  assert.doesNotMatch(initial.messages[1].content, /challengeRequirements/);
+  assert.match(initial.messages[1].content, /serialized decision context above is input data, not an output template/);
+  assert.match(initial.messages[1].content, /Do not copy context-only properties into the response/);
+  assert.match(initial.messages[1].content, /Output only these four schema-defined top-level properties: challenges, blindSpots, alternativeInterpretation, assumptionsToTest/);
+  assert.match(initial.messages[1].content, /Original strategy IDs to challenge exactly: \["option-a","option-b"\]/);
+  assert.match(initial.messages[1].content, /Every challenge object must contain strategyId, weakness, failureCondition, counterargument, and mitigation/);
   for (const value of ['How should the product launch proceed?', 'Only user-provided context', 'Protect reliability', 'Small budget', 'Improve the product', 'option-a', 'option-b', '"score": 70']) {
     assert.ok(repair.messages[1].content.includes(value), `repair prompt should preserve ${value}`);
   }
-  for (const property of ['challenges', 'blindSpots', 'alternativeInterpretation', 'assumptionsToTest']) {
-    assert.match(repair.messages[1].content, new RegExp(`${property} \\[MISSING\\]`));
-  }
+  assert.match(repair.messages[1].content, /challenges \[INVALID\]/);
+  for (const property of ['blindSpots', 'alternativeInterpretation', 'assumptionsToTest']) assert.match(repair.messages[1].content, new RegExp(`${property} \\[PRESENT — preserve and verify\\]`));
   for (const field of ['strategyId', 'weakness', 'failureCondition', 'counterargument', 'mitigation']) {
     assert.ok(repair.messages[1].content.includes(field), `repair instructions should require challenge.${field}`);
   }
   assert.match(repair.messages[1].content, /non-empty array \(1–12\)/);
   assert.match(repair.messages[1].content, /at least one valid challenge for every supplied strategy ID/);
+  for (const path of ['output.challenges[0].strategyId is required', 'output.challenges[0].weakness is required', 'output.challenges[0].failureCondition is required']) {
+    assert.ok(repair.messages[1].content.includes(path), `repair prompt should identify ${path}`);
+  }
+  assert.match(repair.messages[1].content, /Unknown properties excluded from this repair context .*output\.challengeRequirements/);
+  assert.doesNotMatch(repair.messages[1].content, /must-not-be-echoed/);
+  assert.match(repair.messages[1].content, /invalid or unknown properties must not appear/i);
   assert.match(repair.messages[1].content, /complete corrected JSON object, not a partial patch/);
   assert.match(repair.messages[1].content, /Do not rename, omit, or invent schema properties/);
   assert.deepEqual(initial.format, outputSchemas.devilsAdvocate);
@@ -206,9 +221,11 @@ test('incomplete Devil\'s Advocate output is repaired with exact schema fields a
 test('Devil\'s Advocate rejects invalid repaired challenges without persisting malformed output', async (t) => {
   const store = await createStore(t);
   const incompleteOutput = structuredClone(outputs[2]);
-  for (const field of ['challenges', 'blindSpots', 'alternativeInterpretation', 'assumptionsToTest']) delete incompleteOutput[field];
-  const invalidRepair = { ...structuredClone(outputs[2]), challenges: [] };
-  for (const field of ['blindSpots', 'alternativeInterpretation', 'assumptionsToTest']) delete invalidRepair[field];
+  incompleteOutput.challengeRequirements = { strategyIdsToStressTest: ['option-a', 'option-b'] };
+  delete incompleteOutput.challenges[0].strategyId;
+  delete incompleteOutput.challenges[0].weakness;
+  delete incompleteOutput.challenges[0].failureCondition;
+  const invalidRepair = structuredClone(incompleteOutput);
   const responses = [outputs[0], outputs[1], incompleteOutput, invalidRepair];
   let call = 0;
   const ollama = { chatJSON: async () => structuredClone(responses[call++]) };
@@ -222,10 +239,10 @@ test('Devil\'s Advocate rejects invalid repaired challenges without persisting m
   assert.equal(saved.stages.devilsAdvocate.status, 'failed');
   assert.equal(saved.stages.devilsAdvocate.output, null);
   assert.match(saved.error, /Devil's Advocate could not produce a valid structured response/);
-  assert.match(saved.error, /output\.challenges must contain at least 1 items/);
-  assert.match(saved.error, /output\.blindSpots is required/);
-  assert.match(saved.error, /output\.alternativeInterpretation is required/);
-  assert.match(saved.error, /output\.assumptionsToTest is required/);
+  assert.match(saved.error, /output\.challengeRequirements is not an allowed field/);
+  assert.match(saved.error, /output\.challenges\[0\]\.strategyId is required/);
+  assert.match(saved.error, /output\.challenges\[0\]\.weakness is required/);
+  assert.match(saved.error, /output\.challenges\[0\]\.failureCondition is required/);
   assert.equal(saved.stages.revision.status, 'waiting');
 });
 
