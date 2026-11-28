@@ -70,6 +70,9 @@ test('invalid strategy references and incomplete Analyst coverage return actiona
 test('Devil\'s Advocate must challenge every strategy with known IDs and unique challenge IDs', () => {
   assert.deepEqual(workflowOutputIssues('devilsAdvocate', challenges, { strategist }), []);
 
+  const emptyChallenges = agentOutputIssues('devilsAdvocate', { challenges: [] });
+  assert.ok(emptyChallenges.some((issue) => /output\.challenges must contain at least 1 items/.test(issue)));
+
   const missingCoverage = workflowOutputIssues('devilsAdvocate', {
     challenges: [{ challengeId: 'challenge-01', strategyId: 'option-a' }],
   }, { strategist });

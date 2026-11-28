@@ -143,22 +143,34 @@ test('agents execute in sequence, pass earlier outputs, and persist the final re
   assert.ok(job.events.some((event) => event.type === 'stage' && event.retryReason === 'OLLAMA_EMPTY' && event.retryAttempt === 1));
 });
 
-test('missing Devil\'s Advocate challenges reach structural validation and semantic repair', async (t) => {
+test('incomplete Devil\'s Advocate output is repaired with exact schema fields and unchanged inference settings', async (t) => {
   const store = await createStore(t);
-  const missingChallenges = structuredClone(outputs[2]);
-  delete missingChallenges.challenges;
-  const responses = [outputs[0], outputs[1], missingChallenges, outputs[2], outputs[3], outputs[4], outputs[5]];
-  const prompts = [];
+  const incompleteOutput = structuredClone(outputs[2]);
+  for (const field of ['challenges', 'blindSpots', 'alternativeInterpretation', 'assumptionsToTest']) delete incompleteOutput[field];
+  const responses = [outputs[0], outputs[1], incompleteOutput, outputs[2], outputs[3], outputs[4], outputs[5]];
+  const requests = [];
   let call = 0;
-  const ollama = { chatJSON: async (prompt) => {
-    prompts.push(prompt);
-    return structuredClone(responses[call++]);
-  } };
+  const ollama = new OllamaClient(() => store.getSettings(), async (_url, options) => {
+    requests.push(JSON.parse(options.body));
+    const content = JSON.stringify(responses[call++]);
+    return new Response(JSON.stringify({ message: { role: 'assistant', content }, done: true, done_reason: 'stop' }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    });
+  });
   const orchestrator = new DecisionOrchestrator({ store, ollama });
-  const record = await orchestrator.start({ title: 'Repair missing challenges', question: 'Which option fits?' });
+  const record = await orchestrator.start({
+    title: 'Repair missing challenges', question: 'How should the product launch proceed?',
+    context: 'Only user-provided context should guide the review.', objectives: 'Protect reliability while learning from users.',
+    constraints: ['Small budget', 'Limited founder time'], alternatives: ['Improve the product', 'Find early users'],
+  });
   const job = orchestrator.jobs.get(record.id);
-  await waitFor(job);
-  const saved = await store.getDecision(record.id);
+  const originalInfo = console.info;
+  console.info = () => {};
+  let saved;
+  try {
+    await waitFor(job);
+    saved = await store.getDecision(record.id);
+  } finally { console.info = originalInfo; }
 
   assert.equal(call, 7, 'the malformed Devil\'s Advocate response receives one semantic repair');
   assert.equal(saved.status, 'completed', saved.error);
@@ -166,16 +178,38 @@ test('missing Devil\'s Advocate challenges reach structural validation and seman
   assert.deepEqual(saved.stages.devilsAdvocate.output.challenges.map((item) => item.challengeId), ['challenge-01', 'challenge-02']);
   const repairEvent = job.events.find((event) => event.stage === 'devilsAdvocate' && event.repairAttempt);
   assert.ok(repairEvent, 'structural failure should enter semantic repair');
-  assert.ok(repairEvent.validationErrors.some((issue) => /output\.challenges is required/.test(issue)));
-  assert.match(prompts[3], /output\.challenges is required/);
+  const initial = requests[2];
+  const repair = requests[3];
+  assert.ok(repairEvent.validationErrors.some((issue) => /output\.(challenges|blindSpots|alternativeInterpretation|assumptionsToTest) is required/.test(issue)));
+  assert.ok(repair.messages[1].content.startsWith(initial.messages[1].content), 'semantic repair must retain the entire original prompt and context');
+  for (const value of ['How should the product launch proceed?', 'Only user-provided context', 'Protect reliability', 'Small budget', 'Improve the product', 'option-a', 'option-b', '"score": 70']) {
+    assert.ok(repair.messages[1].content.includes(value), `repair prompt should preserve ${value}`);
+  }
+  for (const property of ['challenges', 'blindSpots', 'alternativeInterpretation', 'assumptionsToTest']) {
+    assert.match(repair.messages[1].content, new RegExp(`${property} \\[MISSING\\]`));
+  }
+  for (const field of ['strategyId', 'weakness', 'failureCondition', 'counterargument', 'mitigation']) {
+    assert.ok(repair.messages[1].content.includes(field), `repair instructions should require challenge.${field}`);
+  }
+  assert.match(repair.messages[1].content, /non-empty array \(1–12\)/);
+  assert.match(repair.messages[1].content, /at least one valid challenge for every supplied strategy ID/);
+  assert.match(repair.messages[1].content, /complete corrected JSON object, not a partial patch/);
+  assert.match(repair.messages[1].content, /Do not rename, omit, or invent schema properties/);
+  assert.deepEqual(initial.format, outputSchemas.devilsAdvocate);
+  assert.deepEqual(repair.format, initial.format);
+  assert.deepEqual(repair.options, initial.options);
+  assert.equal(initial.options.num_predict, 2100);
+  assert.equal(repair.model, initial.model);
+  assert.equal(repair.stream, initial.stream);
 });
 
 test('Devil\'s Advocate rejects invalid repaired challenges without persisting malformed output', async (t) => {
   const store = await createStore(t);
-  const missingChallenges = structuredClone(outputs[2]);
-  delete missingChallenges.challenges;
-  const invalidRepair = { ...structuredClone(outputs[2]), challenges: null };
-  const responses = [outputs[0], outputs[1], missingChallenges, invalidRepair];
+  const incompleteOutput = structuredClone(outputs[2]);
+  for (const field of ['challenges', 'blindSpots', 'alternativeInterpretation', 'assumptionsToTest']) delete incompleteOutput[field];
+  const invalidRepair = { ...structuredClone(outputs[2]), challenges: [] };
+  for (const field of ['blindSpots', 'alternativeInterpretation', 'assumptionsToTest']) delete invalidRepair[field];
+  const responses = [outputs[0], outputs[1], incompleteOutput, invalidRepair];
   let call = 0;
   const ollama = { chatJSON: async () => structuredClone(responses[call++]) };
   const orchestrator = new DecisionOrchestrator({ store, ollama });
@@ -188,7 +222,10 @@ test('Devil\'s Advocate rejects invalid repaired challenges without persisting m
   assert.equal(saved.stages.devilsAdvocate.status, 'failed');
   assert.equal(saved.stages.devilsAdvocate.output, null);
   assert.match(saved.error, /Devil's Advocate could not produce a valid structured response/);
-  assert.match(saved.error, /output\.challenges must be an array/);
+  assert.match(saved.error, /output\.challenges must contain at least 1 items/);
+  assert.match(saved.error, /output\.blindSpots is required/);
+  assert.match(saved.error, /output\.alternativeInterpretation is required/);
+  assert.match(saved.error, /output\.assumptionsToTest is required/);
   assert.equal(saved.stages.revision.status, 'waiting');
 });
 
