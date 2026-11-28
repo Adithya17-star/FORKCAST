@@ -177,7 +177,7 @@ function summarizeJudgeEvidence(outputs) {
 }
 
 function normalizeStageOutput(stage, output) {
-  if (stage !== 'devilsAdvocate') return output;
+  if (stage !== 'devilsAdvocate' || !Array.isArray(output?.challenges)) return output;
   return {
     ...output,
     challenges: output.challenges.map((challenge, index) => ({ ...challenge, challengeId: `challenge-${String(index + 1).padStart(2, '0')}` })),

@@ -112,6 +112,7 @@ test('agents execute in sequence, pass earlier outputs, and persist the final re
   assert.deepEqual(saved.report.originalStrategies.map(({ id }) => id), saved.report.revisedStrategies.map(({ id }) => id));
   assert.deepEqual(saved.report.comparativeScores, [{ strategyId: 'option-a', score: 70, rank: 1 }, { strategyId: 'option-b', score: 65, rank: 2 }]);
   assert.equal(saved.report.challengeResolutions[0].challengeId, 'challenge-01');
+  assert.deepEqual(saved.stages.devilsAdvocate.output.challenges.map((item) => item.challengeId), ['challenge-01', 'challenge-02']);
   assert.ok(saved.report.scenarioAnalysis.scenarios.every((scenario) => scenario.strategyOutcomes.length === 2));
   assert.equal(saved.report.riskAnalysis[0].severity, 'unspecified');
   assert.equal(validateAgentOutput('report', saved.report), true);
@@ -140,6 +141,55 @@ test('agents execute in sequence, pass earlier outputs, and persist the final re
   assert.doesNotMatch(prompts[5], /"executiveSummary":"\.\.\."/);
   assert.deepEqual(job.events.filter((e) => e.type === 'stage' && e.status === 'completed').map((e) => e.stage), ['strategist', 'analyst', 'devilsAdvocate', 'revision', 'simulator', 'judge']);
   assert.ok(job.events.some((event) => event.type === 'stage' && event.retryReason === 'OLLAMA_EMPTY' && event.retryAttempt === 1));
+});
+
+test('missing Devil\'s Advocate challenges reach structural validation and semantic repair', async (t) => {
+  const store = await createStore(t);
+  const missingChallenges = structuredClone(outputs[2]);
+  delete missingChallenges.challenges;
+  const responses = [outputs[0], outputs[1], missingChallenges, outputs[2], outputs[3], outputs[4], outputs[5]];
+  const prompts = [];
+  let call = 0;
+  const ollama = { chatJSON: async (prompt) => {
+    prompts.push(prompt);
+    return structuredClone(responses[call++]);
+  } };
+  const orchestrator = new DecisionOrchestrator({ store, ollama });
+  const record = await orchestrator.start({ title: 'Repair missing challenges', question: 'Which option fits?' });
+  const job = orchestrator.jobs.get(record.id);
+  await waitFor(job);
+  const saved = await store.getDecision(record.id);
+
+  assert.equal(call, 7, 'the malformed Devil\'s Advocate response receives one semantic repair');
+  assert.equal(saved.status, 'completed', saved.error);
+  assert.equal(saved.stages.devilsAdvocate.status, 'completed');
+  assert.deepEqual(saved.stages.devilsAdvocate.output.challenges.map((item) => item.challengeId), ['challenge-01', 'challenge-02']);
+  const repairEvent = job.events.find((event) => event.stage === 'devilsAdvocate' && event.repairAttempt);
+  assert.ok(repairEvent, 'structural failure should enter semantic repair');
+  assert.ok(repairEvent.validationErrors.some((issue) => /output\.challenges is required/.test(issue)));
+  assert.match(prompts[3], /output\.challenges is required/);
+});
+
+test('Devil\'s Advocate rejects invalid repaired challenges without persisting malformed output', async (t) => {
+  const store = await createStore(t);
+  const missingChallenges = structuredClone(outputs[2]);
+  delete missingChallenges.challenges;
+  const invalidRepair = { ...structuredClone(outputs[2]), challenges: null };
+  const responses = [outputs[0], outputs[1], missingChallenges, invalidRepair];
+  let call = 0;
+  const ollama = { chatJSON: async () => structuredClone(responses[call++]) };
+  const orchestrator = new DecisionOrchestrator({ store, ollama });
+  const record = await orchestrator.start({ title: 'Reject invalid challenge repair', question: 'Which option fits?' });
+  await waitFor(orchestrator.jobs.get(record.id));
+  const saved = await store.getDecision(record.id);
+
+  assert.equal(call, 4);
+  assert.equal(saved.status, 'failed');
+  assert.equal(saved.stages.devilsAdvocate.status, 'failed');
+  assert.equal(saved.stages.devilsAdvocate.output, null);
+  assert.match(saved.error, /Devil's Advocate could not produce a valid structured response/);
+  assert.match(saved.error, /output\.challenges must be an array/);
+  assert.equal(saved.stages.revision.status, 'waiting');
 });
 
 test('stage prompts require every actual strategy, challenge reference, and Analyst score without placeholder examples', async (t) => {
