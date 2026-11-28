@@ -1,0 +1,11 @@
+node_modules/
+.vscode/
+client-dist/
+dist/
+.vite-cache/
+data/
+.env
+.env.*
+!.env.example
+npm-debug.log*
+.DS_Store

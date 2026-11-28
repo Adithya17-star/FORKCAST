@@ -1,0 +1,49 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { analysisViewData, reportMarkdown } from '../src/api.js';
+
+const original = [{ id: 'local', title: 'Local AI', description: 'Run open models locally.' }];
+const revised = [{ id: 'local', title: 'Local AI with fallback', description: 'Keep local inference with a fallback plan.' }];
+const scores = [{ strategyId: 'local', score: 82, rank: 1 }];
+const challenges = [{ challengeId: 'challenge-01', strategyId: 'local', disposition: 'accepted', challenge: 'Capacity risk', rationale: 'Add an initial load test.' }];
+const disagreements = [{ stage: 'simulator', preferredStrategyIds: ['local'], resolution: 'The Judge chose the alternative for resilience.' }];
+const simulation = {
+  viableStrategyIds: ['local'], excludedStrategies: [], strongestOption: 'local',
+  scenarios: ['optimistic', 'realistic', 'pessimistic'].map((type) => ({
+    type, outcome: `${type} aggregate`, assumptions: [], consequences: [], earlyWarnings: [],
+    strategyOutcomes: [{ strategyId: 'local', outcome: `${type} local outcome`, assumptions: ['Capacity holds'], consequences: ['Costs remain low'], earlyWarnings: ['Latency rises'] }],
+  })),
+};
+const record = {
+  id: 'decision-1', title: 'Startup AI strategy', question: 'Which path should we choose?',
+  context: 'Six-month launch window.', objectives: 'Reduce cost and remain reliable.', constraints: ['Launch within six months'], alternatives: ['Local', 'Cloud'],
+  stages: { strategist: { output: { knownFacts: ['The startup has a six-month window'] } } },
+  report: {
+    executiveSummary: 'Start locally and measure capacity.', recommendedStrategyId: 'local', recommendation: 'Use a measured local-first path.',
+    confidence: { level: 'medium', score: 74, rationale: 'Capacity still needs testing.' }, reasons: ['Avoid recurring API cost.'],
+    alternatives: [], riskAnalysis: [{ risk: 'Latency under load', severity: 'medium', mitigation: 'Load test before launch.' }],
+    assumptions: ['Initial usage remains modest.'], uncertainties: ['Peak concurrent users.'], actionPlan: [{ timeframe: 'Month one', action: 'Run a representative load test.' }],
+    originalStrategies: original, revisedStrategies: revised, comparativeScores: scores,
+    strategyTracking: { originalStrategyIds: ['local'], revisedStrategyIds: ['local'], lineage: [{ originalId: 'local', revisedId: 'local' }] },
+    analystScoreReview: { topScoringStrategyIds: ['local'], selectedStrategyId: 'local', selectedScore: 82, overrideReason: '', ranking: scores },
+    challengeResolutions: challenges, agentDisagreements: disagreements, scenarioAnalysis: simulation,
+  },
+};
+
+test('report and fork-map analysis use the same validated strategy, score, challenge and scenario data', () => {
+  const analysis = analysisViewData(record);
+  assert.strictEqual(analysis.originalStrategies, record.report.originalStrategies);
+  assert.strictEqual(analysis.revisedStrategies, record.report.revisedStrategies);
+  assert.strictEqual(analysis.comparativeScores, record.report.comparativeScores);
+  assert.strictEqual(analysis.challengeResolutions, record.report.challengeResolutions);
+  assert.strictEqual(analysis.agentDisagreements, record.report.agentDisagreements);
+  assert.strictEqual(analysis.simulation, record.report.scenarioAnalysis);
+
+  const markdown = reportMarkdown(record);
+  for (const text of [
+    '## Original strategies', 'Local AI', '## Revised strategies', 'Local AI with fallback',
+    '82/100', 'challenge-01', 'The Judge chose the alternative for resilience.',
+    'optimistic local outcome', 'realistic local outcome', 'pessimistic local outcome',
+    'Latency under load', 'Run a representative load test.',
+  ]) assert.ok(markdown.includes(text), `report should include ${text}`);
+});

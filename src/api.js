@@ -1,0 +1,86 @@
+export async function api(path, options = {}) {
+  const response = await fetch(`/api${path}`, {
+    ...options,
+    headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || data.message || `Request failed (${response.status})`);
+  return data;
+}
+
+export const encode = (value) => encodeURIComponent(value);
+
+export const AGENT_META = [
+  { key: 'strategist', name: 'Strategist', tag: 'STRATEGY DESIGN', mark: 'S', tone: 'green' },
+  { key: 'analyst', name: 'Analyst', tag: 'OPTION ANALYSIS', mark: 'A', tone: 'blue' },
+  { key: 'devilsAdvocate', name: "Devil's Advocate", tag: 'STRESS TEST', mark: 'D', tone: 'violet' },
+  { key: 'simulator', name: 'Simulator', tag: 'SCENARIO LAB', mark: '↗', tone: 'blue' },
+  { key: 'judge', name: 'Orchestrator', tag: 'FINAL SYNTHESIS', mark: '◎', tone: 'violet' },
+];
+
+export const PIPELINE = [
+  ['strategist', 'Strategist builds options'], ['analyst', 'Analyst compares options'],
+  ['devilsAdvocate', "Devil's Advocate stress-tests options"], ['revision', 'Strategist revises the recommendation'],
+  ['simulator', 'Simulator explores three futures'], ['judge', 'Orchestrator synthesizes the report'],
+];
+
+export function formatDate(value) {
+  if (!value) return '—';
+  return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(value));
+}
+
+export function strategyName(record, id) {
+  const strategy = record?.report?.revisedStrategies?.find((item) => item.id === id) ??
+    record?.report?.originalStrategies?.find((item) => item.id === id) ??
+    record?.stages?.revision?.output?.strategies?.find((item) => item.id === id) ??
+    record?.stages?.strategist?.output?.strategies?.find((item) => item.id === id);
+  return strategy?.title ?? id ?? 'Unspecified';
+}
+
+export function analysisViewData(record) {
+  const report = record?.report ?? {};
+  const originalStrategies = report.originalStrategies ?? record?.stages?.strategist?.output?.strategies ?? [];
+  const revisedStrategies = report.revisedStrategies ?? record?.stages?.revision?.output?.strategies ?? originalStrategies;
+  const simulation = report.scenarioAnalysis ?? record?.stages?.simulator?.output ?? { scenarios: [] };
+  const evaluations = record?.stages?.analyst?.output?.evaluations ?? [];
+  const comparativeScores = report.comparativeScores ?? evaluations.map((item) => ({ strategyId: item.strategyId, score: item.score }));
+  return {
+    originalStrategies, revisedStrategies, comparativeScores,
+    strategyTracking: report.strategyTracking ?? record?.strategyTracking ?? null,
+    challengeResolutions: report.challengeResolutions ?? record?.stages?.revision?.output?.challengeResolutions ?? [],
+    agentDisagreements: report.agentDisagreements ?? record?.stages?.judge?.output?.agentDisagreements ?? [],
+    analystScoreReview: report.analystScoreReview ?? record?.stages?.judge?.output?.analystScoreReview ?? null,
+    simulation,
+    scenarios: simulation.scenarios ?? [],
+    viableStrategyIds: simulation.viableStrategyIds ?? (simulation.strongestOption ? [simulation.strongestOption] : []),
+    excludedStrategies: simulation.excludedStrategies ?? [],
+  };
+}
+
+export function reportMarkdown(record) {
+  const report = record.report;
+  if (!report) return '';
+  const analysis = analysisViewData(record);
+  const facts = record.stages?.revision?.output?.knownFacts ?? record.stages?.strategist?.output?.knownFacts ?? [];
+  const strategy = strategyName(record, report.recommendedStrategyId);
+  const bullets = (items) => items?.length ? items.map((item) => `- ${item}`).join('\n') : '- None supplied.';
+  const strategyRows = (items) => items.map((item) => `- **${item.id}: ${item.title}** — ${item.description}`).join('\n') || '- None recorded.';
+  const scoreRows = analysis.comparativeScores.map((item) => `- **Rank ${item.rank ?? '—'} · ${strategyName(record, item.strategyId)} (${item.strategyId}):** ${item.score}/100`).join('\n') || '- No comparative scores recorded.';
+  const scenarioText = analysis.scenarios.map((scenario) => {
+    const outcomes = scenario.strategyOutcomes?.length
+      ? scenario.strategyOutcomes.map((outcome) => `- **${strategyName(record, outcome.strategyId)} (${outcome.strategyId}):** ${outcome.outcome}\n  - Assumptions: ${outcome.assumptions.join('; ')}\n  - Consequences: ${outcome.consequences.join('; ')}\n  - Early warnings: ${outcome.earlyWarnings.join('; ')}`).join('\n')
+      : `- ${scenario.outcome}\n- Assumptions: ${scenario.assumptions.join('; ')}\n- Consequences: ${scenario.consequences.join('; ')}\n- Early warnings: ${scenario.earlyWarnings.join('; ')}`;
+    return `### ${scenario.type[0].toUpperCase()}${scenario.type.slice(1)}\n\n${outcomes}`;
+  }).join('\n\n');
+  return `# ${record.title}\n\n**Decision:** ${record.question}\n\n## User-provided context\n\n${record.context || 'No additional context supplied.'}\n\n**Objectives:** ${record.objectives || 'Not specified.'}\n\n**Constraints:**\n${bullets(record.constraints)}\n\n**Options already considered:**\n${bullets(record.alternatives)}\n\n## Executive summary\n\n${report.executiveSummary}\n\n## Recommendation\n\n**${strategy}** — ${report.recommendation}\n\n## Why this path\n\n${bullets(report.reasons)}\n\n## Confidence: ${report.confidence.level} (${report.confidence.score}/100)\n\n${report.confidence.rationale}\n\n## Original strategies\n\n${strategyRows(analysis.originalStrategies)}\n\n## Revised strategies\n\n${strategyRows(analysis.revisedStrategies)}\n\n## Comparative Analyst scores\n\n${scoreRows}\n\n## Analyst score review\n\nTop-scoring IDs: ${analysis.analystScoreReview?.topScoringStrategyIds?.join(', ') || 'Not recorded.'}\n\nOverride reason: ${analysis.analystScoreReview?.overrideReason || 'No override recorded.'}\n\n## Agent disagreements\n\n${analysis.agentDisagreements.map((item) => `- **${item.stage} preferred ${item.preferredStrategyIds.join(', ')}:** ${item.resolution}`).join('\n') || '- No disagreements recorded.'}\n\n## Devil’s Advocate challenge decisions\n\n${analysis.challengeResolutions.map((item) => `- **${item.disposition.toUpperCase()} · ${item.challengeId} · ${strategyName(record, item.strategyId)}:** ${item.challenge} — ${item.rationale}`).join('\n') || '- No challenge decisions recorded.'}\n\n## Alternatives considered by the Judge\n\n${report.alternatives.map((item) => `- **${strategyName(record, item.strategyId)}:** ${item.whyNot}`).join('\n') || '- None listed.'}\n\n## Risks\n\n${report.riskAnalysis.map((item) => `- **${item.severity}: ${item.risk}** ${item.mitigation}`).join('\n') || '- None listed.'}\n\n## Possible futures by strategy\n\n${scenarioText || '- No scenarios recorded.'}\n\n**Excluded from simulation:**\n${analysis.excludedStrategies.map((item) => `- **${strategyName(record, item.strategyId)}:** ${item.reason}`).join('\n') || '- No revised strategy was excluded.'}\n\n## Facts, assumptions, and uncertainties\n\n**Model-extracted facts (from your inputs, not externally verified):**\n${bullets(facts)}\n\n**Assumptions:**\n${bullets(report.assumptions)}\n\n**Uncertainties:**\n${bullets(report.uncertainties)}\n\n## Action plan\n\n${report.actionPlan.map((item) => `- **${item.timeframe}:** ${item.action}`).join('\n')}\n\n---\nGenerated by FORKCAST using local Ollama inference. No external research was performed. Scenarios are possibilities, not predictions.\n`;
+}
+
+export function downloadReport(record) {
+  const blob = new Blob([reportMarkdown(record)], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = `${record.title.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'forkcast-report'}.md`;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}

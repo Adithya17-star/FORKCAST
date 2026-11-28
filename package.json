@@ -1,0 +1,24 @@
+{
+  "name": "forkcast",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k \"npm:dev:server\" \"npm:dev:client\"",
+    "dev:server": "node --watch backend/server.js",
+    "dev:client": "vite --configLoader runner --host 127.0.0.1",
+    "start": "node backend/server.js",
+    "build": "vite build --configLoader runner",
+    "test": "node --test",
+    "test:watch": "node --test --watch"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.0",
+    "vite": "^6.3.5"
+  }
+}
