@@ -19,7 +19,7 @@ export const agents = {
     id: 'simulator', name: 'Simulator', role: 'SCENARIO SIMULATION', color: 'cyan',
     task: `Return exactly three scenarios with types "optimistic", "realistic", and "pessimistic".
 
-    First, classify every revised strategy ID exactly once into either viableStrategyIds or excludedStrategies. Never invent, rename, or modify a strategy ID.
+    First, classify every revised strategy ID exactly once into either viableStrategyIds or excludedStrategies. Never invent, rename, or modify a strategy ID. When at least two revised strategies are supplied, classify at least two as viable unless a concrete, decision-specific feasibility barrier makes comparison genuinely impossible; explain any such exception.
 
     For EACH of the three scenarios:
     1. Return exactly one strategyOutcomes object for EVERY ID in viableStrategyIds.
@@ -28,7 +28,7 @@ export const agents = {
     4. Do not omit any viable strategy, even if its outcome is similar to another strategy.
     5. Each outcome must explain the consequences for that particular strategy under that scenario.
 
-    The strategyOutcomes array must never be empty when viable strategies exist. All three scenarios must have identical strategy ID coverage.
+    The strategyOutcomes array must never be empty when viable strategies exist. All three scenarios must have identical strategy ID coverage. The purpose is to compare plausible alternatives, so do not exclude a strategy merely because it is less attractive or has higher risks.
 
     strongestOption must be one of the viable strategy IDs. Every excluded strategy requires a meaningful reason of at least 20 characters.
 
@@ -37,7 +37,7 @@ export const agents = {
   },
   judge: {
     id: 'judge', name: 'Orchestrator', role: 'FINAL SYNTHESIS', color: 'violet',
-    task: `Independently synthesize the complete analysis. Inspect the Analyst's exact scores and ranking, every original and revised strategy, every challenge resolution, and every strategy-linked scenario. Never claim a lower-scoring strategy has the highest score. If recommending below the Analyst's top score, give a specific reason in overrideReason. Explain each earlier agent position that differs from your choice. Return all revised alternatives, the exact Analyst ranking, risks, assumptions, calibrated confidence, uncertainties, and concrete next actions. Judge confidence.score is a number from 0 to 1: 0.85 means 85% confidence, not 85. Analyst fit scores remain separate values from 0 to 100. Distinguish supplied facts, assumptions, and possibilities. Return every required field with exact types and enum values; never use null.`,
+    task: `Independently synthesize the complete analysis. Inspect the Analyst's exact scores and ranking, every original and revised strategy, every challenge resolution, and every strategy-linked scenario. Never claim a lower-scoring strategy has the highest score. A Devil's Advocate challenge marked rejected means the criticism was rejected; it does not mean the strategy itself was rejected. Never describe a strategy as rejected solely because its challenge was rejected. State the numeric score and rank consistently whenever comparing strategies. If recommending below the Analyst's top score, give a specific reason in overrideReason. Explain each earlier agent position that differs from your choice. Return all revised alternatives, the exact Analyst ranking, risks, assumptions, calibrated confidence, uncertainties, and concrete next actions. Judge confidence.score is a number from 0 to 1: 0.85 means 85% confidence, not 85. Analyst fit scores remain separate values from 0 to 100. Distinguish supplied facts, assumptions, and possibilities. Return every required field with exact types and enum values; never use null.`,
   },
 };
 
