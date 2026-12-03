@@ -7,7 +7,7 @@ const object = (properties, optional = []) => ({
 });
 const array = (items, minItems = 0, maxItems = 12) => ({ type: 'array', minItems, maxItems, items });
 const strategyId = string(50);
-const numberScore = { type: 'number', minimum: 0, maximum: 100 };
+const numberScore = { type: 'integer', minimum: 0, maximum: 100 };
 const confidenceScore = { type: 'number', minimum: 0, maximum: 1 };
 const strategy = {
   ...object({
@@ -225,7 +225,7 @@ export function simulatorClassificationSchemaForStrategyIds(strategyIds) {
   return {
     type: 'object',
     properties: {
-      viableStrategyIds: { type: 'array', minItems: 1, maxItems: strategyIds.length, items: structuredClone(id) },
+      viableStrategyIds: { type: 'array', minItems: Math.min(2, strategyIds.length), maxItems: strategyIds.length, items: structuredClone(id) },
       excludedStrategies: { type: 'array', minItems: 0, maxItems: strategyIds.length, items: excluded },
       strongestOption: structuredClone(id),
       fragilityFactors: structuredClone(outputSchemas.simulator.properties.fragilityFactors),
