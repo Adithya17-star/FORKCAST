@@ -56,7 +56,7 @@ test('decision input validation accepts up to six alternatives and rejects more'
 });
 
 test('settings allow only valid local HTTP endpoints, model names, and reasoning styles', () => {
-  assert.equal(validateSettings({ ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen2.5:3b', style: 'balanced' }).ok, true);
+  assert.equal(validateSettings({ ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen3:4b', style: 'balanced' }).ok, true);
   assert.equal(validateSettings({ ollamaBaseUrl: 'file:///private', model: '' }).ok, false);
   assert.equal(validateSettings({ ollamaBaseUrl: 'http://user:pass@localhost:11434' }).ok, false);
   assert.equal(validateSettings({ style: 'improvised' }).ok, false);
