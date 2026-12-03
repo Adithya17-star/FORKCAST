@@ -4,7 +4,7 @@ import { OllamaClient, OllamaError } from '../backend/ollama.js';
 import { devilsAdvocateChallengeSchemaForStrategyIds, outputSchemas, revisionChallengeResolutionSchemaForIds, revisionCriticismResponseSchema, revisionEvidenceMetadataSchema, revisionRecommendationMetadataSchemaForStrategyIds, revisionStrategySchemaForId } from '../backend/agents/schemas.js';
 
 const settings = async () => ({
-  ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen2.5:3b', timeoutMs: 10_000, style: 'concise',
+  ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen3:4b', timeoutMs: 10_000, style: 'concise',
 });
 const jsonResponse = (value) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
 const modelResponse = (content, done_reason = 'stop') => jsonResponse({ message: { content }, done_reason });
@@ -363,7 +363,7 @@ test('JSON parse failures log bounded per-attempt metadata without response or p
   assert.equal(diagnostics[1].phase, 'devilsAdvocate-challenges-02-initial');
   assert.ok(Number.isFinite(Date.parse(diagnostics[1].timestamp)));
   assert.deepEqual(diagnostics.map((event) => event.attemptNumber), [1, 2]);
-  assert.deepEqual(diagnostics.map((event) => event.model), ['qwen2.5:3b', 'qwen2.5:3b']);
+  assert.deepEqual(diagnostics.map((event) => event.model), ['qwen3:4b', 'qwen3:4b']);
   assert.deepEqual(diagnostics.map((event) => event.done_reason), ['stop', 'length']);
   assert.deepEqual(diagnostics.map((event) => event.responseContentType), ['non-json-text', 'json-array']);
   assert.deepEqual(diagnostics.map((event) => event.responseLength), [
@@ -489,7 +489,7 @@ test('connection probe rejects an HTTP-success response with no generated conten
   let calls = 0;
   const client = new OllamaClient(settings, async (url) => {
     calls += 1;
-    return url.endsWith('/api/tags') ? jsonResponse({ models: [{ name: 'qwen2.5:3b' }] }) : modelResponse('');
+    return url.endsWith('/api/tags') ? jsonResponse({ models: [{ name: 'qwen3:4b' }] }) : modelResponse('');
   });
   const result = await client.testConnection();
   assert.equal(result.ok, false);
