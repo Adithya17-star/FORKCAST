@@ -19,6 +19,7 @@ async function withApi(t) {
       await store.addDecision(record);
       return record;
     },
+    retryFailedStage: async (id) => ({ id, title: 'Hiring plan', status: 'running', currentStage: 'devilsAdvocate' }),
     attach: () => false,
     cancel: async () => false,
   };
@@ -57,6 +58,10 @@ test('API validates requests, exposes safe settings, and supports decision lifec
   const created = await fetch(`${base}/decisions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'Hiring plan', question: 'Who should we hire?' }) });
   assert.equal(created.status, 202);
   assert.equal((await created.json()).id, 'test-decision');
+
+  const stageRetry = await fetch(`${base}/decisions/test-decision/retry`, { method: 'POST' });
+  assert.equal(stageRetry.status, 202);
+  assert.deepEqual(await stageRetry.json(), { id: 'test-decision', status: 'running', title: 'Hiring plan', currentStage: 'devilsAdvocate' });
 
   const history = await fetch(`${base}/decisions?q=hiring`).then((r) => r.json());
   assert.equal(history.decisions.length, 1);

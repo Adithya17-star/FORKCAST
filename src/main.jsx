@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { api, AGENT_META, PIPELINE, analysisViewData, formatDate, strategyName, downloadReport, encode } from './api.js';
+import { api, AGENT_META, PIPELINE, analysisViewData, confidencePercent, formatDate, strategyName, downloadReport, encode } from './api.js';
 import './styles.css';
 
 const EXAMPLES = [
@@ -17,10 +17,12 @@ function App() {
   const [historyQuery, setHistoryQuery] = useState('');
   const [record, setRecord] = useState(null);
   const [activeId, setActiveId] = useState(null);
+  const [editingRecord, setEditingRecord] = useState(null);
   const [tab, setTab] = useState('live');
   const [feed, setFeed] = useState([]);
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
+  const [analysisReconnectKey, setAnalysisReconnectKey] = useState(0);
 
   const refreshHistory = useCallback(async (query = '') => {
     try { const result = await api(`/decisions?q=${encode(query)}`); setHistory(result.decisions); }
@@ -53,6 +55,27 @@ function App() {
       if (live && result.status === 'running') return;
     } catch (error) { setNotice(error.message); }
     finally { setLoading(false); }
+  }, []);
+
+  const editDecision = useCallback(async (id) => {
+    setLoading(true);
+    setNotice('');
+
+    try {
+      const result = await api(`/decisions/${encode(id)}`);
+
+      if (result.status === 'running') {
+        setNotice('This decision is currently running. Wait for it to finish before editing.');
+        return;
+      }
+
+      setEditingRecord(result);
+      setPage('edit');
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   useEffect(() => {
@@ -96,7 +119,7 @@ function App() {
       };
     }).catch((error) => { if (!disposed) setNotice(error.message); });
     return () => { disposed = true; source?.close(); };
-  }, [activeId, page, refreshConnection, refreshHistory]);
+  }, [activeId, page, analysisReconnectKey, refreshConnection, refreshHistory]);
 
   async function startAnalysis(input) {
     setLoading(true); setNotice(''); setFeed([]);
@@ -107,6 +130,54 @@ function App() {
       void refreshHistory('');
     } catch (error) { setNotice(error.message); }
     finally { setLoading(false); }
+  }
+
+  async function rerunAnalysis(input) {
+    if (!editingRecord) return;
+
+    setLoading(true);
+    setNotice('');
+    setFeed([]);
+
+    try {
+      const result = await api(`/decisions/${encode(editingRecord.id)}/rerun`, {
+        method: 'POST',
+        body: JSON.stringify(input),
+      });
+
+      const updated = await api(`/decisions/${encode(result.id)}`);
+
+      setRecord(updated);
+      setActiveId(updated.id);
+      setEditingRecord(null);
+      setPage('analysis');
+      setTab('live');
+
+      void refreshHistory('');
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function retryFailedAnalysis() {
+    if (!activeId) return;
+    setLoading(true);
+    setNotice('');
+    setFeed([]);
+    try {
+      const result = await api(`/decisions/${encode(activeId)}/retry`, { method: 'POST' });
+      setRecord(await api(`/decisions/${encode(result.id)}`));
+      setPage('analysis');
+      setTab('live');
+      setAnalysisReconnectKey((key) => key + 1);
+      void refreshHistory('');
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setLoading(false);
+    }
   }
 
   async function cancelAnalysis() {
@@ -132,14 +203,25 @@ function App() {
       <div className="sidebar-bottom"><div className="local-chip"><span className={`status-dot ${connection?.connected ? 'online' : 'offline'}`}></span><span><b>{connection?.connected ? 'Ollama connected' : 'Ollama offline'}</b><small>{connection?.connected ? connection.model : 'Local inference unavailable'}</small></span></div><div className="sidebar-foot">LOCAL BY DESIGN <span>·</span> v1.0</div></div>
     </aside>
     <main className="main-area">
-      <header className="topbar"><div className="breadcrumb"><span>FORKCAST</span><b>/</b><strong>{page === 'command' ? 'OVERVIEW' : page === 'new' ? 'NEW DECISION' : page === 'analysis' ? 'ANALYSIS WORKSPACE' : page === 'history' ? 'HISTORY' : 'SETTINGS'}</strong></div><div className="top-actions"><span className="local-only"><i></i> LOCAL INFERENCE</span><button className="button button-primary button-small" onClick={() => setPage('new')}><span>＋</span> New decision</button></div></header>
+      <header className="topbar"><div className="breadcrumb"><span>FORKCAST</span><b>/</b><strong>{page === 'command' ? 'OVERVIEW' : page === 'new' ? 'NEW DECISION' : page === 'edit' ? 'EDIT DECISION' : page === 'analysis' ? 'ANALYSIS WORKSPACE' : page === 'history' ? 'HISTORY' : 'SETTINGS'}</strong></div><div className="top-actions"><span className="local-only"><i></i> LOCAL INFERENCE</span><button className="button button-primary button-small" onClick={() => setPage('new')}><span>＋</span> New decision</button></div></header>
       {notice && <div className="notice"><span>{notice}</span><button onClick={() => setNotice('')} aria-label="Dismiss message">×</button></div>}
       <div className="page-content" key={`${page}-${page === 'analysis' ? activeId : ''}`}>
         {page === 'command' && <Dashboard connection={connection} history={history} onNew={() => setPage('new')} onOpen={openDecision} onSettings={() => setPage('settings')} />}
         {page === 'new' && <DecisionWorkspace onSubmit={startAnalysis} loading={loading} connection={connection} onSettings={() => setPage('settings')} />}
-        {page === 'analysis' && record && <AnalysisWorkspace record={record} tab={tab} setTab={setTab} feed={feed} onCancel={cancelAnalysis} onExport={() => downloadReport(record)} onNew={() => setPage('new')} onOpenMap={() => setTab('map')} />}
+        {page === 'edit' && editingRecord && (
+          <DecisionWorkspace
+            initialRecord={editingRecord}
+            editing
+            onSubmit={rerunAnalysis}
+            loading={loading}
+            connection={connection}
+            onSettings={() => setPage('settings')}
+            onCancel={() => setPage('analysis')}
+          />
+        )}
+        {page === 'analysis' && record && <AnalysisWorkspace record={record} tab={tab} setTab={setTab} feed={feed} onCancel={cancelAnalysis} onRetry={retryFailedAnalysis} retrying={loading} onExport={() => downloadReport(record)} onNew={() => setPage('new')} onEdit={() => editDecision(record.id)} onOpenMap={() => setTab('map')} />}
         {page === 'analysis' && !record && <div className="empty-state"><div className="empty-glyph">◈</div><h2>No active analysis</h2><p>Start a decision to see the agents work through it.</p><button className="button button-primary" onClick={() => setPage('new')}>Start a decision</button></div>}
-        {page === 'history' && <HistoryPage history={history} query={historyQuery} onQuery={setHistoryQuery} onOpen={openDecision} onDelete={deleteDecision} />}
+        {page === 'history' && <HistoryPage history={history} query={historyQuery} onQuery={setHistoryQuery} onOpen={openDecision} onEdit={editDecision} onDelete={deleteDecision} />}
         {page === 'settings' && settings && <SettingsPage settings={settings} onSave={async (value) => { const saved = await api('/settings', { method: 'PUT', body: JSON.stringify(value) }); setSettings(saved); await refreshConnection(); return saved; }} onTest={() => api('/ollama/test', { method: 'POST' })} onRefreshModels={() => api('/ollama/models')} />}
         {page === 'settings' && !settings && <div className="loading-block">Loading settings…</div>}
       </div>
@@ -172,15 +254,51 @@ function DecisionCard({ item, onClick }) {
   return <button className="decision-card" onClick={onClick}><div className="decision-card-top"><span className={`pill-status ${item.status}`}>{item.status === 'running' && <i></i>}{item.status}</span><span>{formatDate(item.createdAt)}</span></div><h3>{item.title}</h3><p>{item.executiveSummary || item.error || item.question}</p><div className="decision-card-foot"><span>{item.status === 'completed' ? 'OPEN REPORT' : item.status === 'running' ? 'VIEW LIVE ANALYSIS' : 'VIEW ANALYSIS'}</span><b>↗</b></div></button>;
 }
 
-function DecisionWorkspace({ onSubmit, loading, connection, onSettings }) {
-  const [form, setForm] = useState({ title: '', question: '', context: '', objectives: '', constraints: '', alternatives: '' });
-  const set = (key, value) => setForm((current) => ({ ...current, [key]: value }));
+function DecisionWorkspace({
+  onSubmit,
+  loading,
+  connection,
+  onSettings,
+  initialRecord,
+  editing = false,
+  onCancel,
+}) {
+  const [form, setForm] = useState(() => ({
+    title: initialRecord?.title ?? '',
+    question: initialRecord?.question ?? '',
+    context: initialRecord?.context ?? '',
+    objectives: initialRecord?.objectives ?? '',
+    constraints: (initialRecord?.constraints ?? []).join('\n'),
+    alternatives: (initialRecord?.alternatives ?? []).join('\n'),
+  }));
+
+  useEffect(() => {
+    setForm({
+      title: initialRecord?.title ?? '',
+      question: initialRecord?.question ?? '',
+      context: initialRecord?.context ?? '',
+      objectives: initialRecord?.objectives ?? '',
+      constraints: (initialRecord?.constraints ?? []).join('\n'),
+      alternatives: (initialRecord?.alternatives ?? []).join('\n'),
+    });
+  }, [initialRecord]);
+
+  const set = (key, value) =>
+    setForm((current) => ({ ...current, [key]: value }));
   function submit(event) {
     event.preventDefault();
     onSubmit({ title: form.title.trim(), question: form.question.trim(), context: form.context.trim(), objectives: form.objectives.trim(), constraints: form.constraints.split('\n').map((x) => x.trim()).filter(Boolean), alternatives: form.alternatives.split('\n').map((x) => x.trim()).filter(Boolean) });
   }
   return <>
-    <PageHeading eyebrow="NEW ANALYSIS / 01" title="Frame the decision." subtitle="Give the agents enough context to challenge your assumptions and compare real options." />
+    <PageHeading
+      eyebrow={editing ? 'EDIT DECISION / RERUN' : 'NEW ANALYSIS / 01'}
+      title={editing ? 'Refine the decision.' : 'Frame the decision.'}
+      subtitle={
+        editing
+          ? 'Update the saved inputs and rerun the analysis. Your previous run will be preserved.'
+          : 'Give the agents enough context to challenge your assumptions and compare real options.'
+      }
+    />
     {!connection?.connected && <div className="inline-warning"><span>⌁</span><div><b>Ollama is not connected</b><p>You can set up your decision now. Analysis needs Ollama running with a model installed.</p></div><button onClick={onSettings}>Setup details</button></div>}
     <form className="workspace-layout" onSubmit={submit}>
       <div className="form-main">
@@ -189,19 +307,90 @@ function DecisionWorkspace({ onSubmit, loading, connection, onSettings }) {
         <label className="field-label" htmlFor="context">CONTEXT <span>Optional</span></label><textarea id="context" className="text-area" maxLength="8000" placeholder="Relevant background, people involved, timing, or what you have already considered…" value={form.context} onChange={(e) => set('context', e.target.value)} />
         <label className="field-label" htmlFor="objectives">WHAT DOES A GOOD OUTCOME LOOK LIKE? <span>Optional</span></label><textarea id="objectives" className="text-area short-area" maxLength="4000" placeholder="Your priorities, success criteria, or non-negotiables…" value={form.objectives} onChange={(e) => set('objectives', e.target.value)} />
         <div className="two-fields"><div><label className="field-label" htmlFor="constraints">CONSTRAINTS <span>One per line</span></label><textarea id="constraints" className="text-area short-area" placeholder={'Budget cap\nTime limit\nLocation'} value={form.constraints} onChange={(e) => set('constraints', e.target.value)} /></div><div><label className="field-label" htmlFor="alternatives">OPTIONS YOU HAVE IN MIND <span>One per line</span></label><textarea id="alternatives" className="text-area short-area" placeholder={'Stay where I am\nMake a change gradually'} value={form.alternatives} onChange={(e) => set('alternatives', e.target.value)} /></div></div>
-        <div className="form-submit"><div><span className="secure-mark">⌑</span> Analysis runs on your local Ollama model.</div><button className="button button-primary button-large" disabled={loading}>{loading ? <><span className="button-spinner"></span> Starting…</> : <>Start analysis <span>↗</span></>}</button></div>
+        <div className="form-submit">
+          <div>
+            <span className="secure-mark">⌑</span>
+            Analysis runs on your local Ollama model.
+          </div>
+
+          <div className="analysis-actions">
+            {editing && (
+              <button
+                type="button"
+                className="button button-outline"
+                onClick={onCancel}
+                disabled={loading}
+              >
+                Cancel
+              </button>
+            )}
+
+            <button
+              className="button button-primary button-large"
+              disabled={loading}
+            >
+              {loading ? (
+                <>
+                  <span className="button-spinner"></span>
+                  {editing ? 'Preparing rerun…' : 'Starting…'}
+                </>
+              ) : (
+                <>
+                  {editing ? 'Save & rerun analysis' : 'Start analysis'}
+                  <span>↗</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
       </div>
       <aside className="form-aside"><div className="aside-card"><div className="eyebrow">THE WORKFLOW</div><h3>Six stages of<br />consideration.</h3><div className="workflow-list">{PIPELINE.map(([key, label], index) => <div className="workflow-item" key={key}><span>{String(index + 1).padStart(2, '0')}</span><b>{label}</b></div>)}</div></div><div className="aside-card prompt-card"><div className="eyebrow">NEED A STARTING POINT?</div><h3>Try an example.</h3>{EXAMPLES.map((example, index) => <button type="button" className="example-prompt" key={example} onClick={() => { set('title', ['Career move', 'Product priorities', 'Rent or buy'][index]); set('question', example); }}><span>↳</span>{example}</button>)}</div><div className="aside-foot">No web research is performed. The final report clearly separates assumptions from supplied facts.</div></aside>
     </form>
   </>;
 }
 
-function AnalysisWorkspace({ record, tab, setTab, feed, onCancel, onExport, onNew, onOpenMap }) {
+function AnalysisWorkspace({ record, tab, setTab, feed, onCancel, onRetry, retrying, onExport, onNew, onEdit, onOpenMap }) {
   const stageProgress = PIPELINE.filter(([key]) => record.stages?.[key]?.status === 'completed').length;
   const busy = record.status === 'running';
   const tabs = [['live', 'Agent workspace'], ['map', 'Decision fork map'], ['report', 'Final report']];
   return <>
-    <div className="analysis-heading"><div><div className="eyebrow">ANALYSIS / {record.status.toUpperCase()}</div><h1>{record.title}</h1><p>{record.question}</p></div><div className="analysis-actions">{record.report && <button className="button button-outline button-small" onClick={onExport}>↓ Export .md</button>}{busy && <button className="button button-danger button-small" onClick={onCancel}>Cancel analysis</button>}<button className="button button-primary button-small" onClick={onNew}>＋ New</button></div></div>
+    <div className="analysis-heading">
+      <div>
+        <div className="eyebrow">ANALYSIS / {record.status.toUpperCase()}</div>
+        <h1>{record.title}</h1>
+        <p>{record.question}</p>
+      </div>
+
+      <div className="analysis-actions">
+        {record.report && (
+          <button className="button button-outline button-small" onClick={onExport}>
+            ↓ Export .md
+          </button>
+        )}
+
+        {!busy && (
+          <button className="button button-outline button-small" onClick={onEdit}>
+            ✎ Edit
+          </button>
+        )}
+
+        {record.status === 'failed' && (
+          <button className="button button-primary button-small" onClick={onRetry} disabled={retrying}>
+            {retrying ? 'Resuming…' : '↻ Retry failed stage'}
+          </button>
+        )}
+
+        {busy && (
+          <button className="button button-danger button-small" onClick={onCancel}>
+            Cancel analysis
+          </button>
+        )}
+
+        <button className="button button-primary button-small" onClick={onNew}>
+          ＋ New
+        </button>
+      </div>
+    </div>
     <div className="run-progress"><div><span className="progress-kicker">{busy ? 'IN PROGRESS' : record.status === 'completed' ? 'ANALYSIS COMPLETE' : `${record.status.toUpperCase()} ANALYSIS`}</span><b>{busy ? PIPELINE.find(([, label]) => label && record.currentStage && label.toLowerCase().includes(record.currentStage.toLowerCase()))?.[1] ?? (record.currentStage ? PIPELINE.find(([key]) => key === record.currentStage)?.[1] : 'Preparing the agent workspace') : record.status === 'completed' ? 'A recommendation is ready to review' : record.error || 'Partial analysis saved.'}</b></div><div className="progress-right"><span>{stageProgress} / 6 stages</span><div className="progress-track"><i style={{ width: `${(stageProgress / 6) * 100}%` }}></i></div></div></div>
     <div className="tab-bar">{tabs.map(([key, label]) => <button key={key} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>{label}{key === 'report' && record.report && <span className="tab-ready">READY</span>}</button>)}</div>
     {tab === 'live' && <LiveView record={record} feed={feed} />}
@@ -242,7 +431,7 @@ function AgentOutput({ record, agentKey, stages }) {
   if (agentKey === 'devilsAdvocate') return <div className="agent-output"><p>{current.alternativeInterpretation}</p>{current.challenges.map((item) => <details key={item.challengeId ?? `${item.strategyId}-${item.failureCondition}`}><summary>{item.challengeId && <small>{item.challengeId} · </small>}{strategyName(record, item.strategyId)} · {item.failureCondition}</summary><p>{item.weakness}</p><p><b>Mitigation:</b> {item.mitigation}</p></details>)}</div>;
   if (agentKey === 'simulator') return <div className="agent-output scenario-mini-list">{current.scenarios.map((scenario) => <div key={scenario.type}><span className={`scenario-dot ${scenario.type}`}></span><b>{scenario.type}</b><p>{scenario.outcome}</p>{scenario.strategyOutcomes?.map((item) => <p key={item.strategyId}><b>{strategyName(record, item.strategyId)}:</b> {item.outcome}</p>)}</div>)}{current.excludedStrategies?.map((item) => <p key={item.strategyId}><b>Excluded · {strategyName(record, item.strategyId)}:</b> {item.reason}</p>)}</div>;
   const review = current.analystScoreReview;
-  return <div className="agent-output"><div className="judge-call"><span>RECOMMENDED PATH</span><b>{strategyName(record, current.recommendedStrategyId)}</b><small>{current.confidence.level} confidence · {current.confidence.score}/100</small></div><p>{current.executiveSummary}</p>{review && <details><summary>Analyst score review</summary><p>Top score: {review.topScoringStrategyIds?.join(', ')} · selected score: {review.selectedScore}/100</p>{review.ranking?.map((item) => <p key={item.strategyId}>Rank {item.rank}: {strategyName(record, item.strategyId)} · {item.score}/100</p>)}{review.overrideReason && <p>{review.overrideReason}</p>}</details>}{(current.agentDisagreements ?? []).map((item) => <details key={item.stage}><summary>Disagreement with {item.stage}</summary><p>{item.resolution}</p></details>)}{record.stages?.judge?.notes?.map((note, index) => <small className="agent-note" key={index}>{note}</small>)}</div>;
+  return <div className="agent-output"><div className="judge-call"><span>RECOMMENDED PATH</span><b>{strategyName(record, current.recommendedStrategyId)}</b><small>{current.confidence.level} confidence · {confidencePercent(record, current.confidence.score)}/100</small></div><p>{current.executiveSummary}</p>{review && <details><summary>Analyst score review</summary><p>Top score: {review.topScoringStrategyIds?.join(', ')} · selected score: {review.selectedScore}/100</p>{review.ranking?.map((item) => <p key={item.strategyId}>Rank {item.rank}: {strategyName(record, item.strategyId)} · {item.score}/100</p>)}{review.overrideReason && <p>{review.overrideReason}</p>}</details>}{(current.agentDisagreements ?? []).map((item) => <details key={item.stage}><summary>Disagreement with {item.stage}</summary><p>{item.resolution}</p></details>)}{record.stages?.judge?.notes?.map((note, index) => <small className="agent-note" key={index}>{note}</small>)}</div>;
 }
 
 function ForkMap({ record }) {
@@ -272,7 +461,7 @@ function ReportView({ record, onExport, onMap }) {
   return <div className="report-layout"><article className="report-main">
     <div className="report-kicker"><span className="report-stamp">F</span><span>FORKCAST DECISION BRIEF<br /><b>{formatDate(record.completedAt || record.updatedAt)}</b></span><span className="report-id">#{record.id.slice(0, 8).toUpperCase()}</span></div>
     <div className="report-title-block"><div className="eyebrow">EXECUTIVE SUMMARY</div><h2>{report.executiveSummary}</h2><p className="report-question">“{record.question}”</p></div>
-    <div className="recommendation-block"><div className="recommendation-top"><span className="rec-icon">↗</span><span>RECOMMENDED STRATEGY</span><span className="confidence-pill">{report.confidence.level} confidence · {report.confidence.score}/100</span></div><h3>{selected?.title ?? report.recommendedStrategyId}</h3><p>{report.recommendation}</p><div className="rec-rationale"><span>WHY THIS FITS</span><p>{selected?.rationale ?? report.reasons[0]}</p></div></div>
+    <div className="recommendation-block"><div className="recommendation-top"><span className="rec-icon">↗</span><span>RECOMMENDED STRATEGY</span><span className="confidence-pill">{report.confidence.level} confidence · {confidencePercent(record, report.confidence.score)}/100</span></div><h3>{selected?.title ?? report.recommendedStrategyId}</h3><p>{report.recommendation}</p><div className="rec-rationale"><span>WHY THIS FITS</span><p>{selected?.rationale ?? report.reasons[0]}</p></div></div>
     <ReportSection title="The case for this path" number="01"><ul className="reason-list">{report.reasons.map((item, index) => <li key={index}><span>{String(index + 1).padStart(2, '0')}</span><p>{item}</p></li>)}</ul></ReportSection>
     <ReportSection title="Strategy lineage and comparative scores" number="02"><div className="comparison-list">{analysis.originalStrategies.map((original) => {
       const revised = analysis.revisedStrategies.find((item) => item.id === original.id);
@@ -287,15 +476,31 @@ function ReportView({ record, onExport, onMap }) {
     <ReportSection title="Assumptions & uncertainties" number="08"><div className="uncertainty-grid"><div><span className="subsection-label">SUPPLIED CONTEXT</span><p>{record.context || 'No additional context supplied.'}</p>{record.objectives && <p><b>Objective:</b> {record.objectives}</p>}{record.constraints?.length > 0 && <ul>{record.constraints.map((item, index) => <li key={index}><b>Constraint:</b> {item}</li>)}</ul>}</div><div><span className="subsection-label">MODEL-EXTRACTED FACTS</span>{facts.length ? <ul>{facts.map((item, index) => <li key={index}>{item}</li>)}</ul> : <p className="muted">No fact list was extracted.</p>}<small>Extracted from your inputs; not externally verified.</small></div><div><span className="subsection-label">ASSUMPTIONS</span><ul>{report.assumptions.map((item, index) => <li key={index}>{item}</li>)}</ul></div><div><span className="subsection-label">STILL UNCERTAIN</span><ul>{report.uncertainties.map((item, index) => <li key={index}>{item}</li>)}</ul></div></div></ReportSection>
     <ReportSection title="Recommended next actions" number="09"><div className="action-plan">{report.actionPlan.map((item, index) => <div key={index}><span>{String(index + 1).padStart(2, '0')}</span><div><small>{item.timeframe}</small><b>{item.action}</b></div><i></i></div>)}</div></ReportSection>
     <div className="report-disclaimer">LOCAL MODEL ANALYSIS · NO EXTERNAL RESEARCH PERFORMED<br />Scenarios are possibilities based on stated context, not predictions.</div>
-  </article><aside className="report-aside"><div className="confidence-card"><div className="eyebrow">JUDGE CONFIDENCE</div><strong>{report.confidence.score}<small>/100</small></strong><div className="confidence-track"><i style={{ width: `${report.confidence.score}%` }}></i></div><span className={`confidence-level ${report.confidence.level}`}>{report.confidence.level} confidence</span><p>{report.confidence.rationale}</p></div><div className="aside-card report-tools"><div className="eyebrow">REPORT TOOLS</div><button className="tool-button" onClick={onExport}><span>↓</span><div><b>Export as Markdown</b><small>Portable .md file</small></div><i>↗</i></button><button className="tool-button" onClick={() => window.print()}><span>▤</span><div><b>Print / Save PDF</b><small>Use your browser print dialog</small></div><i>↗</i></button><button className="tool-button" onClick={onMap}><span>⑂</span><div><b>Explore fork map</b><small>Compare paths visually</small></div><i>↗</i></button></div><div className="confidence-note"><b>How to read confidence</b><p>{report.confidence.rationale}</p><span>Confidence reflects evidence completeness and alignment, not certainty of outcome.</span></div></aside></div>;
+  </article><aside className="report-aside"><div className="confidence-card"><div className="eyebrow">JUDGE CONFIDENCE</div><strong>{confidencePercent(record, report.confidence.score)}<small>/100</small></strong><div className="confidence-track"><i style={{ width: `${confidencePercent(record, report.confidence.score)}%` }}></i></div><span className={`confidence-level ${report.confidence.level}`}>{report.confidence.level} confidence</span><p>{report.confidence.rationale}</p></div><div className="aside-card report-tools"><div className="eyebrow">REPORT TOOLS</div><button className="tool-button" onClick={onExport}><span>↓</span><div><b>Export as Markdown</b><small>Portable .md file</small></div><i>↗</i></button><button className="tool-button" onClick={() => window.print()}><span>▤</span><div><b>Print / Save PDF</b><small>Use your browser print dialog</small></div><i>↗</i></button><button className="tool-button" onClick={onMap}><span>⑂</span><div><b>Explore fork map</b><small>Compare paths visually</small></div><i>↗</i></button></div><div className="confidence-note"><b>How to read confidence</b><p>{report.confidence.rationale}</p><span>Confidence reflects evidence completeness and alignment, not certainty of outcome.</span></div></aside></div>;
 }
 
 function ReportSection({ title, number, children }) { return <section className="report-section"><div className="report-section-head"><span>{number}</span><h3>{title}</h3></div>{children}</section>; }
 
-function HistoryPage({ history, query, onQuery, onOpen, onDelete }) {
+function HistoryPage({ history, query, onQuery, onOpen, onEdit, onDelete }) {
   const [filter, setFilter] = useState('all');
   const shown = history.filter((item) => filter === 'all' || item.status === filter);
-  return <><PageHeading eyebrow="LOCAL ARCHIVE" title="Decision history." subtitle="Every run, its outputs, and the final report saved on this device." /><div className="history-toolbar"><div className="search-box"><span>⌕</span><input aria-label="Search decisions" placeholder="Search by title or decision…" value={query} onChange={(e) => onQuery(e.target.value)} /><kbd>⌘ K</kbd></div><div className="filter-pills">{['all', 'completed', 'running', 'failed'].map((item) => <button key={item} className={filter === item ? 'active' : ''} onClick={() => setFilter(item)}>{item[0].toUpperCase() + item.slice(1)}</button>)}</div></div><div className="history-count">{shown.length} {shown.length === 1 ? 'DECISION' : 'DECISIONS'} {query && `MATCHING “${query.toUpperCase()}”`}</div>{shown.length ? <div className="history-list">{shown.map((item) => <div className="history-row" key={item.id}><button className="history-main" onClick={() => onOpen(item.id, { live: item.status === 'running' })}><div className="history-mark">{item.status === 'completed' ? '✓' : item.status === 'running' ? '◌' : '!'}</div><div className="history-content"><div><span className={`pill-status ${item.status}`}>{item.status}</span><time>{formatDate(item.createdAt)}</time></div><b>{item.title}</b><p>{item.executiveSummary || item.error || item.question}</p></div><span className="history-open">↗</span></button><button className="delete-button" onClick={() => onDelete(item)} aria-label={`Delete ${item.title}`}>×</button></div>)}</div> : <div className="empty-state history-empty"><div className="empty-glyph">⌕</div><h2>No matching decisions</h2><p>Try another search, or start a new analysis.</p></div>}</>;
+  return <><PageHeading eyebrow="LOCAL ARCHIVE" title="Decision history." subtitle="Every run, its outputs, and the final report saved on this device." /><div className="history-toolbar"><div className="search-box"><span>⌕</span><input aria-label="Search decisions" placeholder="Search by title or decision…" value={query} onChange={(e) => onQuery(e.target.value)} /><kbd>⌘ K</kbd></div><div className="filter-pills">{['all', 'completed', 'running', 'failed'].map((item) => <button key={item} className={filter === item ? 'active' : ''} onClick={() => setFilter(item)}>{item[0].toUpperCase() + item.slice(1)}</button>)}</div></div><div className="history-count">{shown.length} {shown.length === 1 ? 'DECISION' : 'DECISIONS'} {query && `MATCHING “${query.toUpperCase()}”`}</div>{shown.length ? <div className="history-list">{shown.map((item) => <div className="history-row" key={item.id}><button className="history-main" onClick={() => onOpen(item.id, { live: item.status === 'running' })}><div className="history-mark">{item.status === 'completed' ? '✓' : item.status === 'running' ? '◌' : '!'}</div><div className="history-content"><div><span className={`pill-status ${item.status}`}>{item.status}</span><time>{formatDate(item.createdAt)}</time></div><b>{item.title}</b><p>{item.executiveSummary || item.error || item.question}</p></div><span className="history-open">↗</span></button>{item.status !== 'running' && (
+  <button
+    className="edit-button"
+    onClick={() => onEdit(item.id)}
+    aria-label={`Edit ${item.title}`}
+  >
+    Edit
+  </button>
+)}
+
+<button
+  className="delete-button"
+  onClick={() => onDelete(item)}
+  aria-label={`Delete ${item.title}`}
+>
+  ×
+</button></div>)}</div> : <div className="empty-state history-empty"><div className="empty-glyph">⌕</div><h2>No matching decisions</h2><p>Try another search, or start a new analysis.</p></div>}</>;
 }
 
 function SettingsPage({ settings, onSave, onTest, onRefreshModels }) {

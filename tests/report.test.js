@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analysisViewData, reportMarkdown } from '../src/api.js';
+import { analysisViewData, confidencePercent, reportMarkdown } from '../src/api.js';
 
 const original = [{ id: 'local', title: 'Local AI', description: 'Run open models locally.' }];
 const revised = [{ id: 'local', title: 'Local AI with fallback', description: 'Keep local inference with a fallback plan.' }];
@@ -46,4 +46,11 @@ test('report and fork-map analysis use the same validated strategy, score, chall
     'optimistic local outcome', 'realistic local outcome', 'pessimistic local outcome',
     'Latency under load', 'Run a representative load test.',
   ]) assert.ok(markdown.includes(text), `report should include ${text}`);
+});
+
+test('Markdown confidence displays versioned ratios as percentages and leaves historical percentages intact', () => {
+  assert.equal(confidencePercent({ integrityVersion: 3 }, 0.85), 85);
+  assert.equal(confidencePercent({ integrityVersion: 2 }, 74), 74);
+  const current = { ...record, integrityVersion: 3, report: { ...record.report, confidence: { ...record.report.confidence, score: 0.85 } } };
+  assert.match(reportMarkdown(current), /Confidence: medium \(85\/100\)/);
 });

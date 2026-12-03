@@ -8,6 +8,7 @@ const object = (properties, optional = []) => ({
 const array = (items, minItems = 0, maxItems = 12) => ({ type: 'array', minItems, maxItems, items });
 const strategyId = string(50);
 const numberScore = { type: 'number', minimum: 0, maximum: 100 };
+const confidenceScore = { type: 'number', minimum: 0, maximum: 1 };
 const strategy = {
   ...object({
     id: { ...strategyId, pattern: '^[a-zA-Z0-9_-]+$' },
@@ -64,7 +65,7 @@ const simulatorSchema = object({
 
 const judgeProperties = {
   executiveSummary: string(2500), recommendedStrategyId: strategyId, recommendation: string(3000),
-  confidence: object({ level: { type: 'string', enum: ['low', 'medium', 'high'] }, score: numberScore, rationale: string() }),
+  confidence: object({ level: { type: 'string', enum: ['low', 'medium', 'high'] }, score: confidenceScore, rationale: string() }),
   reasons: stringList(), alternatives: array(object({ strategyId, whyNot: string() }), 0, 6),
   riskAnalysis: array(object({ risk: string(), severity: { type: 'string', enum: ['low', 'medium', 'high', 'unspecified'] }, mitigation: string() }), 0, 12),
   assumptions: stringList(), uncertainties: stringList(), actionPlan: array(object({ timeframe: string(80), action: string(1000) }), 1, 12),
@@ -95,7 +96,9 @@ export const outputSchemas = {
   }),
   devilsAdvocate: object({
     challenges: array(challenge, 1, 12),
-    blindSpots: stringList(), alternativeInterpretation: string(2000), assumptionsToTest: stringList(),
+    blindSpots: stringList(),
+    alternativeInterpretation: string(2000),
+    assumptionsToTest: stringList(),
   }),
   revision: object({
     ...commonStrategy(), responseToCriticism: string(2000),
@@ -116,4 +119,220 @@ export function judgeSchemaForStrategyIds(strategyIds) {
   const schema = structuredClone(outputSchemas.judge);
   schema.properties.recommendedStrategyId.enum = [...strategyIds];
   return schema;
+}
+
+function validateDynamicIds(ids, label, max = 6) {
+  if (!Array.isArray(ids) || ids.length < 1 || ids.length > max ||
+      ids.some((id) => typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,50}$/.test(id)) ||
+      new Set(ids).size !== ids.length) {
+    throw new TypeError(`${label} requires 1–${max} unique IDs.`);
+  }
+}
+
+/** A decision-scoped schema for revising one original strategy at a time. */
+export function revisionStrategySchemaForId(strategyId) {
+  validateDynamicIds([strategyId], 'Revision strategy schema');
+  const schema = structuredClone(outputSchemas.revision.properties.strategies.items);
+  schema.properties.id.enum = [strategyId];
+  if (!schema.required.includes('tradeoffs')) schema.required.push('tradeoffs');
+  return schema;
+}
+
+/** Decision-scoped schema for selecting an original strategy and calibrating confidence. */
+export function revisionRecommendationMetadataSchemaForStrategyIds(strategyIds) {
+  validateDynamicIds(strategyIds, 'Revision recommendation metadata schema');
+  const source = outputSchemas.revision.properties;
+  const properties = Object.fromEntries(['recommendedStrategyId', 'confidence']
+    .map((key) => [key, structuredClone(source[key])]));
+  properties.recommendedStrategyId.enum = [...strategyIds];
+  return {
+    type: 'object', properties,
+    required: Object.keys(properties), additionalProperties: false,
+  };
+}
+
+/** Small schema for decision-grounded facts and assumptions. */
+export function revisionEvidenceMetadataSchema() {
+  const source = outputSchemas.revision.properties;
+  const properties = Object.fromEntries(['knownFacts', 'assumptions']
+    .map((key) => [key, structuredClone(source[key])]));
+  return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
+}
+
+/** Small schema for the decision-wide response to Devil's Advocate criticism. */
+export function revisionCriticismResponseSchema() {
+  const properties = { responseToCriticism: structuredClone(outputSchemas.revision.properties.responseToCriticism) };
+  return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
+}
+
+/** A bounded Devil's Advocate challenge batch for exact strategy IDs. */
+export function devilsAdvocateChallengeSchemaForStrategyIds(strategyIds) {
+  validateDynamicIds(strategyIds, 'Devil’s Advocate challenge schema');
+  const source = outputSchemas.devilsAdvocate.properties.challenges;
+  const item = structuredClone(source.items);
+  item.properties.strategyId.enum = [...strategyIds];
+  // Challenge IDs are assigned deterministically when the validated segment is assembled.
+  delete item.properties.challengeId;
+  item.required = Object.keys(item.properties);
+  return {
+    type: 'object',
+    properties: {
+      challenges: { type: 'array', minItems: strategyIds.length, maxItems: strategyIds.length, items: item },
+    },
+    required: ['challenges'],
+    additionalProperties: false,
+  };
+}
+
+/** Decision-wide Devil's Advocate fields, generated separately from strategy challenges. */
+export function devilsAdvocateMetadataSchema() {
+  const source = outputSchemas.devilsAdvocate.properties;
+  const properties = Object.fromEntries(['blindSpots', 'alternativeInterpretation', 'assumptionsToTest']
+    .map((key) => [key, structuredClone(source[key])]));
+  properties.blindSpots.maxItems = 3;
+  properties.blindSpots.items.maxLength = 180;
+  properties.alternativeInterpretation.maxLength = 500;
+  properties.assumptionsToTest.maxItems = 3;
+  properties.assumptionsToTest.items.maxLength = 180;
+  return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
+}
+
+/** Decision-scoped viability classification for the Simulator. */
+export function simulatorClassificationSchemaForStrategyIds(strategyIds) {
+  validateDynamicIds(strategyIds, 'Simulator classification schema');
+  const id = { type: 'string', minLength: 1, maxLength: 50, enum: [...strategyIds] };
+  const excluded = structuredClone(outputSchemas.simulator.properties.excludedStrategies.items);
+  excluded.properties.strategyId = structuredClone(id);
+  excluded.properties.reason.minLength = 20;
+  return {
+    type: 'object',
+    properties: {
+      viableStrategyIds: { type: 'array', minItems: 1, maxItems: strategyIds.length, items: structuredClone(id) },
+      excludedStrategies: { type: 'array', minItems: 0, maxItems: strategyIds.length, items: excluded },
+      strongestOption: structuredClone(id),
+      fragilityFactors: structuredClone(outputSchemas.simulator.properties.fragilityFactors),
+    },
+    required: ['viableStrategyIds', 'excludedStrategies', 'strongestOption', 'fragilityFactors'],
+    additionalProperties: false,
+  };
+}
+
+/** A single scenario whose outcomes are constrained to the classified viable IDs. */
+export function simulatorScenarioSchemaForType(viableStrategyIds, scenarioType) {
+  validateDynamicIds(viableStrategyIds, 'Simulator scenario schema');
+  if (!['optimistic', 'realistic', 'pessimistic'].includes(scenarioType)) throw new TypeError('Simulator scenario type is invalid.');
+  const scenario = structuredClone(outputSchemas.simulator.properties.scenarios.items);
+  scenario.properties.type.enum = [scenarioType];
+  scenario.properties.strategyOutcomes.minItems = viableStrategyIds.length;
+  scenario.properties.strategyOutcomes.maxItems = viableStrategyIds.length;
+  scenario.properties.strategyOutcomes.items.properties.strategyId.enum = [...viableStrategyIds];
+  return scenario;
+}
+
+/** Judge selection and its required Analyst override explanation, when needed. */
+export function judgeSelectionSchemaForStrategyIds(strategyIds) {
+  validateDynamicIds(strategyIds, 'Judge selection schema');
+  const properties = {
+    recommendedStrategyId: structuredClone(outputSchemas.judge.properties.recommendedStrategyId),
+    overrideReason: structuredClone(outputSchemas.judge.properties.analystScoreReview.properties.overrideReason),
+  };
+  properties.recommendedStrategyId.enum = [...strategyIds];
+  return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
+}
+
+/** Judge decision headline fields, separated from confidence and supporting reasons. */
+export function judgeSummarySchema() {
+  const source = outputSchemas.judge.properties;
+  const properties = Object.fromEntries(
+    ['executiveSummary', 'recommendation'].map((key) => [
+      key,
+      {
+        ...structuredClone(source[key]),
+        maxLength: 500,
+      },
+    ]),
+  );
+
+  return {
+    type: 'object',
+    properties,
+    required: Object.keys(properties),
+    additionalProperties: false,
+  };
+}
+
+/** Judge calibration and evidence reasons, generated independently of the headline text. */
+export function judgeConfidenceReasonsSchema() {
+  const source = outputSchemas.judge.properties;
+  const properties = Object.fromEntries(['confidence', 'reasons']
+    .map((key) => [key, structuredClone(source[key])]));
+  return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
+}
+
+export function judgeAlternativesSchemaForStrategyIds(strategyIds, recommendedStrategyId) {
+  validateDynamicIds(strategyIds, 'Judge alternatives schema');
+  if (!strategyIds.includes(recommendedStrategyId)) throw new TypeError('Judge alternatives require an allowed recommendation ID.');
+  const alternatives = strategyIds.filter((id) => id !== recommendedStrategyId);
+  const item = structuredClone(outputSchemas.judge.properties.alternatives.items);
+  item.properties.strategyId.enum = [...alternatives];
+  return {
+    type: 'object',
+    properties: { alternatives: { type: 'array', minItems: alternatives.length, maxItems: alternatives.length, items: item } },
+    required: ['alternatives'], additionalProperties: false,
+  };
+}
+
+export function judgeRiskAnalysisSchema() {
+  return { type: 'object', properties: { riskAnalysis: structuredClone(outputSchemas.judge.properties.riskAnalysis) }, required: ['riskAnalysis'], additionalProperties: false };
+}
+
+export function judgeAssumptionsSchema() {
+  const properties = Object.fromEntries(['assumptions', 'uncertainties'].map((key) => [key, structuredClone(outputSchemas.judge.properties[key])]));
+  return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
+}
+
+export function judgeActionPlanSchema() {
+  return { type: 'object', properties: { actionPlan: structuredClone(outputSchemas.judge.properties.actionPlan) }, required: ['actionPlan'], additionalProperties: false };
+}
+
+export function judgeDisagreementsSchemaForStrategyIds(strategyIds, candidateStages) {
+  validateDynamicIds(strategyIds, 'Judge disagreements schema');
+  if (!Array.isArray(candidateStages) || candidateStages.length > 4 ||
+      candidateStages.some((candidate) => !['strategist', 'analyst', 'revision', 'simulator'].includes(candidate.stage)) ||
+      new Set(candidateStages.map((candidate) => candidate.stage)).size !== candidateStages.length) {
+    throw new TypeError('Judge disagreements schema requires up to four unique earlier stages.');
+  }
+  const item = structuredClone(outputSchemas.judge.properties.agentDisagreements.items);
+  item.properties.stage.enum = candidateStages.map((candidate) => candidate.stage);
+  item.properties.preferredStrategyIds.items.enum = [...strategyIds];
+  return {
+    type: 'object',
+    properties: { agentDisagreements: { type: 'array', minItems: candidateStages.length, maxItems: candidateStages.length, items: item } },
+    required: ['agentDisagreements'], additionalProperties: false,
+  };
+}
+
+/** A decision-scoped schema for resolving the complete supplied challenge set. */
+export function revisionChallengeResolutionSchemaForIds(challengeIds) {
+  validateDynamicIds(challengeIds, 'Revision challenge schema', 12);
+  return {
+    type: 'object',
+    properties: {
+      challengeResolutions: {
+        type: 'array', minItems: challengeIds.length, maxItems: challengeIds.length,
+        items: {
+          type: 'object',
+          properties: {
+            challengeId: { type: 'string', enum: [...challengeIds] },
+            disposition: { type: 'string', enum: ['accepted', 'rejected'] },
+            rationale: { type: 'string', minLength: 16, maxLength: 1600 },
+          },
+          required: ['challengeId', 'disposition', 'rationale'],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['challengeResolutions'],
+    additionalProperties: false,
+  };
 }

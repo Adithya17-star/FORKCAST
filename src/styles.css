@@ -119,3 +119,30 @@ a { color: inherit; }
 .agent-note { display: block; margin-top: 6px; color: #c7b57d; font-size: 8px; line-height: 1.5; }
 .map-score { margin: 8px 0; padding: 7px 8px; border: 1px solid #263a30; border-radius: 4px; color: #7f988a; background: #0c1411; font: 7px var(--mono); letter-spacing: .04em; }.map-score b { margin-left: 4px; color: #a5d9b5; font-weight: 600; }
 .comparison-list,.resolution-list { display: flex; flex-direction: column; gap: 7px; }.comparison-row,.resolution-list > div,.analyst-review,.excluded-list { padding: 9px; border: 1px solid #26332e; border-radius: 4px; background: #0b1210; }.comparison-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }.comparison-head b,.resolution-list b,.analyst-review b,.excluded-list > b { color: #b9cbc0; font-size: 9px; }.comparison-head span { color: #87b99a; font: 7px var(--mono); white-space: nowrap; }.comparison-row p,.resolution-list p,.analyst-review p,.excluded-list p { margin: 6px 0 0; color: #879890; font-size: 8px; line-height: 1.55; }.comparison-row p small { margin-right: 4px; color: #718d7d; font: 7px var(--mono); }.analyst-review { margin-top: 8px; border-color: #30463a; }.resolution-status.accepted { color: #94d6a6; }.resolution-status.rejected { color: #ddb18c; }.scenario-outcome { padding-top: 7px; margin-top: 7px; border-top: 1px solid #293831; }.scenario-outcome > b { display: block; color: #b8c9c0; font-size: 8px; }.excluded-list { margin-top: 8px; }.excluded-list .muted { color: #73857c; }
+
+/* History Edit Button */
+.edit-button {
+  min-height: 27px;
+  padding: 0 9px;
+  flex: 0 0 auto;
+  border: 1px solid #2b3935;
+  border-radius: 4px;
+  color: #a2edc8;
+  background: #101918;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease;
+}
+
+.edit-button:hover {
+  background: #172720;
+  border-color: #6ed6a3;
+}
+
+@media (max-width: 620px) {
+  .edit-button {
+    padding: 0 7px;
+    font-size: 9px;
+  }
+}

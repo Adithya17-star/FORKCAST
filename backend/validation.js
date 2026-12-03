@@ -78,7 +78,11 @@ function schemaIssues(schema, value, field = 'output') {
 
 function placeholderIssues(value, field = 'output', issues = []) {
   if (typeof value === 'string') {
-    if (/^(?:\.{3,}|…+|todo|tbd|placeholder|sample text)$/i.test(value.trim())) {
+    const normalized = value.trim();
+    const genericPlaceholder = /^(?:\.{3,}|…+|todo|tbd|placeholder|sample text)$/i.test(normalized);
+    const schemaExample = /^(?:string|number|boolean|object|array|integer|null)$/i.test(normalized) &&
+      /(?:^|\.)(?:executiveSummary|recommendation)$/.test(field);
+    if (genericPlaceholder || schemaExample) {
       issues.push(`${field} is unresolved placeholder text; provide decision-specific content.`);
     }
   } else if (Array.isArray(value)) {
@@ -89,16 +93,39 @@ function placeholderIssues(value, field = 'output', issues = []) {
   return issues;
 }
 
-export function agentOutputIssues(stage, value, { allowPlaceholders = false } = {}) {
-  const schema = outputSchemas[stage];
-  if (!schema) return [`Unknown agent stage: ${stage}`];
+/** Validate an internal structured-output component against its exact schema. */
+export function schemaOutputIssues(schema, value, { allowPlaceholders = false } = {}) {
+  if (!schema) return ['Unknown output schema.'];
   const issues = schemaIssues(schema, value);
   if (!allowPlaceholders) issues.push(...placeholderIssues(value));
+  return issues.slice(0, 30);
+}
+
+export function agentOutputIssues(stage, value, {
+  allowPlaceholders = false,
+  allowLegacyConfidencePercent = false,
+  allowKnownPersistedTitleCutoff = false,
+} = {}) {
+  let schema = outputSchemas[stage];
+  if (!schema) return [`Unknown agent stage: ${stage}`];
+  if (allowLegacyConfidencePercent && ['judge', 'report'].includes(stage)) {
+    schema = structuredClone(schema);
+    schema.properties.confidence.properties.score.maximum = 100;
+  }
+  const issues = schemaOutputIssues(schema, value, { allowPlaceholders });
   if (issues.length) return issues.slice(0, 30);
   if (['strategist', 'revision'].includes(stage)) {
     const ids = idList(value.strategies);
     if (duplicates(ids).length) issues.push('output.strategies must use unique IDs');
     if (!ids.includes(value.recommendedStrategyId)) issues.push('output.recommendedStrategyId must refer to an available strategy');
+    if (stage === 'strategist') {
+      value.strategies.forEach((strategy, index) => {
+        // Target the known mid-word cutoff without guessing at arbitrary final words.
+        if (!allowKnownPersistedTitleCutoff && /\bwhilecontin[.,!?;:]?$/i.test(strategy.title.trim())) {
+          issues.push(`output.strategies[${index}].title must end in a complete word; use its existing description as context.`);
+        }
+      });
+    }
   }
   if (stage === 'simulator') {
     const types = value.scenarios.map((scenario) => scenario.type);
@@ -111,6 +138,157 @@ export function agentOutputIssues(stage, value, { allowPlaceholders = false } = 
 
 export function validateAgentOutput(stage, value, options) {
   return agentOutputIssues(stage, value, options).length === 0;
+}
+
+const scheduleNumberWords = new Map([
+  ['a', 1], ['an', 1], ['once', 1], ['one', 1], ['twice', 2], ['two', 2], ['three', 3], ['four', 4],
+  ['five', 5], ['six', 6], ['seven', 7], ['eight', 8], ['nine', 9], ['ten', 10], ['eleven', 11], ['twelve', 12],
+]);
+const scheduleQuantityPattern = /\b(\d+(?:\.\d+)?|a|an|once|one|twice|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*-?\s*(hours?|hrs?|h|days?|videos?|posts?|sessions?|times?)\b/gi;
+const scheduleCadencePattern = /\b(daily|weekly|monthly|per\s+(?:day|week|month)|each\s+(?:day|week|month)|every\s+(?:day|week|month)|a\s+(?:day|week|month))\b|\/\s*(?:day|week|month)\b/gi;
+const scheduleActivityPatterns = [
+  { activity: 'employment', pattern: /\b(?:jobs?|employment|applications?|interviews?|career)\b/gi },
+  { activity: 'content', pattern: /\b(?:youtube|videos?|production|channel|content|editing)\b/gi },
+  { activity: 'learning', pattern: /\b(?:study|studying|learning|courses?|practice)\b/gi },
+];
+
+function cadenceName(cue) {
+  const normalized = cue.toLowerCase();
+  if (normalized.includes('day')) return 'day';
+  if (normalized.includes('week')) return 'week';
+  if (normalized.includes('month')) return 'month';
+  return null;
+}
+
+function nearestSentence(text, start, end) {
+  const boundaries = /[.!?;\n]/g;
+  let sentenceStart = 0;
+  let sentenceEnd = text.length;
+  for (const match of text.matchAll(boundaries)) {
+    if (match.index < start) sentenceStart = match.index + 1;
+    else { sentenceEnd = match.index; break; }
+  }
+  return { start: sentenceStart, end: sentenceEnd, value: text.slice(sentenceStart, sentenceEnd) };
+}
+
+function scheduleCadence(text, start, end, sentence, allowSentenceFallback = true) {
+  const before = text.slice(Math.max(sentence.start, start - 24), start);
+  const after = text.slice(end, Math.min(sentence.end, end + 32));
+  const directCues = [
+    ...[...before.matchAll(/(?:\/|\bper\s+|\beach\s+|\bevery\s+|\ba\s+)(day|week|month)\s*$|\b(daily|weekly|monthly)\s*$/gi)].map((m) => m[1] ?? m[2]),
+    ...[...after.matchAll(/^\s*(?:\/|per\s+|each\s+|every\s+|a\s+)(day|week|month)\b|^\s*(daily|weekly|monthly)\b/gi)].map((m) => m[1] ?? m[2]),
+  ].map(cadenceName).filter(Boolean);
+  const uniqueDirect = [...new Set(directCues)];
+  if (uniqueDirect.length === 1) return uniqueDirect[0];
+  if (uniqueDirect.length > 1) return null;
+  if (!allowSentenceFallback) return null;
+  const sentenceCues = [...new Set([...sentence.value.matchAll(scheduleCadencePattern)].map((m) => cadenceName(m[0])).filter(Boolean))];
+  return sentenceCues.length === 1 ? sentenceCues[0] : null;
+}
+
+function scheduleActivity(text, start, end, sentence) {
+  const nextQuantityPattern = new RegExp(scheduleQuantityPattern.source, 'gi');
+  nextQuantityPattern.lastIndex = end;
+  const nextQuantity = nextQuantityPattern.exec(text);
+  const forwardEnd = Math.min(sentence.end, end + 48, nextQuantity?.index ?? sentence.end);
+  const forwardWindow = text.slice(end, Math.max(end, forwardEnd));
+  const forward = [];
+  for (const { activity, pattern } of scheduleActivityPatterns) {
+    pattern.lastIndex = 0;
+    for (const match of forwardWindow.matchAll(pattern)) forward.push({ activity, distance: match.index });
+  }
+  forward.sort((a, b) => a.distance - b.distance);
+  if (forward.length) {
+    const closest = forward.filter((item) => item.distance === forward[0].distance);
+    const activities = [...new Set(closest.map((item) => item.activity))];
+    return activities.length === 1 ? activities[0] : null;
+  }
+
+  const windowStart = Math.max(sentence.start, start - 48);
+  const windowEnd = Math.min(sentence.end, end + 48);
+  const window = text.slice(windowStart, windowEnd);
+  const candidates = [];
+  for (const { activity, pattern } of scheduleActivityPatterns) {
+    pattern.lastIndex = 0;
+    for (const match of window.matchAll(pattern)) {
+      const matchStart = windowStart + match.index;
+      const matchEnd = matchStart + match[0].length;
+      const distance = matchEnd < start ? start - matchEnd : matchStart > end ? matchStart - end : 0;
+      candidates.push({ activity, distance });
+    }
+  }
+  candidates.sort((a, b) => a.distance - b.distance);
+  if (!candidates.length) return null;
+  const closest = candidates.filter((item) => item.distance === candidates[0].distance);
+  const activities = [...new Set(closest.map((item) => item.activity))];
+  return activities.length === 1 ? activities[0] : null;
+}
+
+function extractScheduleFacts(value, path) {
+  if (typeof value !== 'string') return [];
+  const facts = [];
+  for (const match of value.matchAll(scheduleQuantityPattern)) {
+    const rawAmount = match[1].toLowerCase();
+    const amount = Number.isFinite(Number(rawAmount)) ? Number(rawAmount) : scheduleNumberWords.get(rawAmount);
+    const rawUnit = match[2].toLowerCase();
+    const unit = /^(?:h|hr|hrs|hour|hours)$/.test(rawUnit) ? 'hours'
+      : /^day/.test(rawUnit) ? 'days'
+        : /^video/.test(rawUnit) ? 'videos'
+          : /^post/.test(rawUnit) ? 'posts'
+            : /^session/.test(rawUnit) ? 'sessions' : 'times';
+    const end = match.index + match[0].length;
+    const sentence = nearestSentence(value, match.index, end);
+    const cadence = scheduleCadence(value, match.index, end, sentence, unit !== 'days');
+    // Bare durations such as “the next 30 days” are dates, not allocations.
+    if (unit === 'days' && !cadence) continue;
+    if (['videos', 'posts', 'sessions', 'times'].includes(unit) && !cadence) continue;
+    facts.push({
+      amount, unit, cadence: cadence ?? 'unspecified',
+      activity: scheduleActivity(value, match.index, end, sentence), path,
+      text: match[0].trim(),
+    });
+  }
+  return facts;
+}
+
+function sameScheduleFact(left, right) {
+  return left.amount === right.amount && left.unit === right.unit && left.cadence === right.cadence && left.activity === right.activity;
+}
+
+/** Validate Judge time allocations against the selected revised strategy only. */
+export function judgeScheduleIssues(output, selectedStrategy) {
+  if (!selectedStrategy || typeof selectedStrategy !== 'object') return ['Judge schedule validation requires the selected revised strategy.'];
+  const sourceText = [selectedStrategy.title, selectedStrategy.description, selectedStrategy.rationale, ...(selectedStrategy.tradeoffs ?? [])];
+  const authoritative = sourceText.flatMap((value, index) => extractScheduleFacts(value, `selectedStrategy[${index}]`));
+  const riskAnalysis = Array.isArray(output?.riskAnalysis) ? output.riskAnalysis : [];
+  const actionPlan = Array.isArray(output?.actionPlan) ? output.actionPlan : [];
+  const mentions = [
+    ...riskAnalysis.flatMap((item, index) => [
+      ...extractScheduleFacts(item.risk, `riskAnalysis[${index}].risk`),
+      ...extractScheduleFacts(item.mitigation, `riskAnalysis[${index}].mitigation`),
+    ]),
+    ...actionPlan.flatMap((item, index) => [
+      ...extractScheduleFacts(item.timeframe, `actionPlan[${index}].timeframe`),
+      ...extractScheduleFacts(item.action, `actionPlan[${index}].action`),
+    ]),
+  ];
+  const issues = [];
+  for (const fact of mentions) {
+    if (!authoritative.some((source) => sameScheduleFact(fact, source))) {
+      issues.push(`output.${fact.path} includes an unverified numeric schedule (${fact.text}); use only the selected strategy's stated schedule or omit numeric allocations.`);
+    }
+  }
+  const riskFacts = mentions.filter((fact) => fact.path.startsWith('riskAnalysis'));
+  const actionFacts = mentions.filter((fact) => fact.path.startsWith('actionPlan'));
+  for (const risk of riskFacts) {
+    for (const action of actionFacts) {
+      if (risk.activity !== null && risk.activity === action.activity &&
+          risk.unit === action.unit && (risk.amount !== action.amount || risk.cadence !== action.cadence)) {
+        issues.push(`output.${action.path} conflicts with output.${risk.path} on a numeric schedule; preserve the selected strategy's same activity, amount, and cadence in both components.`);
+      }
+    }
+  }
+  return [...new Set(issues)];
 }
 
 export function rankAnalystEvaluations(evaluations = []) {
@@ -195,7 +373,7 @@ function hasFalseTopScoreClaim(output, strategies, leaders, selectedId) {
 }
 
 /** Cross-stage checks applied before an agent response can be persisted or handed downstream. */
-export function workflowOutputIssues(stage, output, previous = {}, { allowLegacyChallengeCoverage = false } = {}) {
+export function workflowOutputIssues(stage, output, previous = {}, { allowLegacyChallengeCoverage = false, allowLegacyObjectiveMismatch = false } = {}) {
   const issues = [];
   const original = previous.strategist?.strategies ?? [];
   const originalIds = idList(original);
@@ -231,6 +409,10 @@ export function workflowOutputIssues(stage, output, previous = {}, { allowLegacy
     const missing = originalIds.filter((id) => !ids.includes(id));
     const extra = ids.filter((id) => !originalIds.includes(id));
     if (missing.length || extra.length) issues.push(`Strategist revision must preserve the complete original strategy set. Missing: ${missing.join(', ') || 'none'}; unexpected: ${extra.join(', ') || 'none'}.`);
+    if (!allowLegacyObjectiveMismatch && (!Array.isArray(output.objectives) || !Array.isArray(previous.strategist?.objectives) ||
+        JSON.stringify(output.objectives) !== JSON.stringify(previous.strategist.objectives))) {
+      issues.push('Strategist revision must copy the complete original objectives array without changes.');
+    }
     const challengeIds = (previous.devilsAdvocate?.challenges ?? []).map((item) => item.challengeId).filter(Boolean);
     const resolutions = output.challengeResolutions ?? [];
     const resolutionIds = resolutions.map((item) => item.challengeId);
@@ -316,7 +498,7 @@ export function workflowOutputIssues(stage, output, previous = {}, { allowLegacy
 /** Strict integrity checks for new records; legacy records remain readable without migration. */
 export function decisionIntegrityIssues(record, options = {}) {
   if (record.integrityVersion === undefined) return [];
-  if (record.integrityVersion !== 2) return ['Unsupported decision integrity version.'];
+  if (![2, 3].includes(record.integrityVersion)) return ['Unsupported decision integrity version.'];
   const issues = [];
   const sequence = ['strategist', 'analyst', 'devilsAdvocate', 'revision', 'simulator', 'judge'];
   const outputs = {};

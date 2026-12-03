@@ -1,7 +1,16 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { agents, basePrompt } from './agents/definitions.js';
-import { judgeSchemaForStrategyIds, outputSchemas } from './agents/schemas.js';
-import { agentOutputIssues, decisionIntegrityIssues, judgeRecommendationIssues, rankAnalystEvaluations, workflowOutputIssues } from './validation.js';
+import {
+  judgeActionPlanSchema, judgeAlternativesSchemaForStrategyIds, judgeAssumptionsSchema,
+  judgeConfidenceReasonsSchema, judgeDisagreementsSchemaForStrategyIds, judgeRiskAnalysisSchema,
+  judgeSummarySchema,
+  judgeSchemaForStrategyIds, judgeSelectionSchemaForStrategyIds, outputSchemas,
+  devilsAdvocateChallengeSchemaForStrategyIds, devilsAdvocateMetadataSchema,
+  revisionChallengeResolutionSchemaForIds, revisionEvidenceMetadataSchema,
+  revisionRecommendationMetadataSchemaForStrategyIds, revisionStrategySchemaForId,
+  simulatorClassificationSchemaForStrategyIds, simulatorScenarioSchemaForType,
+} from './agents/schemas.js';
+import { agentOutputIssues, decisionIntegrityIssues, judgeRecommendationIssues, judgeScheduleIssues, rankAnalystEvaluations, schemaOutputIssues, workflowOutputIssues } from './validation.js';
 import { OllamaError } from './ollama.js';
 
 const sequence = ['strategist', 'analyst', 'devilsAdvocate', 'revision', 'simulator', 'judge'];
@@ -9,6 +18,283 @@ const stageLabel = { strategist: 'Strategist builds options', analyst: 'Analyst 
 const waitingStages = Object.fromEntries(sequence.map((key) => [key, { status: 'waiting', output: null }]));
 const clip = (value, max = 220) => typeof value === 'string' ? value.slice(0, max) : '';
 const snippets = (items, count = 3, max = 160) => (Array.isArray(items) ? items : []).slice(0, count).map((item) => clip(item, max)).filter(Boolean);
+
+export function stageOutputBudget(stage, style, strategyCount = 2) {
+  if (stage === 'devilsAdvocate') {
+    const count = Number.isInteger(strategyCount) ? Math.max(2, Math.min(6, strategyCount)) : 2;
+    return {
+      concise: 750 + count * 130,
+      balanced: 900 + count * 180,
+      thorough: 1100 + count * 200,
+    }[style] ?? 800 + count * 120;
+  }
+  const budgets = {
+    strategist: { concise: 1100, balanced: 1600, thorough: 2200 },
+    analyst: { concise: 1300, balanced: 1900, thorough: 2600 },
+    revision: { concise: 1200, balanced: 1600, thorough: 2200 },
+    simulator: { concise: 2800, balanced: 4000, thorough: 5200 },
+    judge: { concise: 2100, balanced: 3200, thorough: 4600 },
+  };
+  return budgets[stage]?.[style] ?? budgets[stage]?.balanced;
+}
+
+export function devilsAdvocateSegmentBudget(style, strategyCount) {
+  const count = Number.isInteger(strategyCount) ? Math.max(1, Math.min(2, strategyCount)) : 1;
+  return {
+    concise: 420 + count * 170,
+    balanced: 520 + count * 210,
+    thorough: 650 + count * 260,
+  }[style] ?? 520 + count * 210;
+}
+
+const DEVILS_ADVOCATE_SEGMENT_SIZE = 2;
+
+function revisionStrategyBudget(style) {
+  return { concise: 350, balanced: 500, thorough: 700 }[style] ?? 500;
+}
+
+function revisionRecommendationBudget(style) {
+  return { concise: 120, balanced: 180, thorough: 240 }[style] ?? 180;
+}
+
+function revisionEvidenceBudget(style) {
+  return { concise: 150, balanced: 220, thorough: 300 }[style] ?? 220;
+}
+
+function revisionCriticismBudget(style) {
+  return { concise: 120, balanced: 180, thorough: 240 }[style] ?? 180;
+}
+
+function revisionResolutionBudget(style, count) {
+  const base = { concise: 220, balanced: 300, thorough: 380 }[style] ?? 300;
+  const perChallenge = { concise: 65, balanced: 85, thorough: 105 }[style] ?? 85;
+  return Math.min(1600, base + perChallenge * count);
+}
+
+function simulatorClassificationBudget(style, strategyCount) {
+  const base = { concise: 180, balanced: 240, thorough: 300 }[style] ?? 240;
+  const perStrategy = { concise: 45, balanced: 60, thorough: 75 }[style] ?? 60;
+  return Math.min(750, base + perStrategy * strategyCount);
+}
+
+function simulatorScenarioBudget(style, viableCount) {
+  const base = { concise: 300, balanced: 400, thorough: 500 }[style] ?? 400;
+  const perStrategy = { concise: 75, balanced: 100, thorough: 120 }[style] ?? 100;
+  return Math.min(1250, base + perStrategy * viableCount);
+}
+
+function judgeComponentBudget(component, style, strategyCount = 2, disagreementCount = 0) {
+  const scale = { concise: 0.75, balanced: 1, thorough: 1.25 }[style] ?? 1;
+  const base = {
+    selection: 180,
+    summary: 500,
+    confidenceReasons: 260,
+    alternatives: 200 + strategyCount * 75,
+    risks: 360,
+    assumptions: 260,
+    actions: 320,
+    disagreements: 140 + disagreementCount * 115,
+  }[component] ?? 300;
+  return Math.min(1000, Math.ceil(base * scale));
+}
+
+function revisionComponentIssues(part, output, schema, outputs, expectedStrategyId) {
+  const issues = schemaOutputIssues(schema, output);
+  if (issues.length) return issues;
+  if (part === 'strategy') {
+    if (output.id !== expectedStrategyId) issues.push(`Revision strategy ID must exactly match the authoritative original ID "${expectedStrategyId}".`);
+  } else if (part === 'resolutions') {
+    const expected = outputs.devilsAdvocate.challenges.map((item) => item.challengeId);
+    const actual = output.challengeResolutions.map((item) => item.challengeId);
+    const duplicates = [...new Set(actual.filter((id, index) => actual.indexOf(id) !== index))];
+    const missing = expected.filter((id) => !actual.includes(id));
+    const unknown = actual.filter((id) => !expected.includes(id));
+    if (duplicates.length) issues.push(`Revision resolutions must include each challenge only once. Duplicates: ${duplicates.join(', ')}.`);
+    if (missing.length) issues.push(`Revision resolutions omitted challenges: ${missing.join(', ')}.`);
+    if (unknown.length) issues.push(`Revision resolutions referenced unknown challenges: ${[...new Set(unknown)].join(', ')}.`);
+    if (output.challengeResolutions.some((item) => item.rationale.trim().length < 16)) issues.push('Every revision challenge resolution must include a meaningful rationale of at least 16 characters.');
+  }
+  return issues;
+}
+
+function buildResponseToCriticism(challenges, challengeResolutions) {
+  const challengeById = new Map(
+    challenges.map((challenge) => [challenge.challengeId, challenge]),
+  );
+
+  const statements = challengeResolutions.map((resolution) => {
+    const challenge = challengeById.get(resolution.challengeId);
+
+    if (!challenge) {
+      throw new OllamaError(
+        `Cannot summarize unknown challenge ID: ${resolution.challengeId}.`,
+        'AGENT_VALIDATION',
+        502,
+      );
+    }
+
+    const disposition = resolution.disposition === 'accepted'
+      ? 'accepted as a material risk to monitor'
+      : 'rejected after review of the revision';
+
+    return `For ${challenge.strategyId}, the concern "${clip(challenge.weakness, 120)}" was ${disposition}. Rationale: ${clip(resolution.rationale, 180)}.`;
+  });
+
+  return clip(statements.join(' '), 1990);
+}
+
+export function assembleRevisionOutput(original, revisedStrategies, metadata, challengeResolutions, challenges = []) {
+  const originalIds = Array.isArray(original?.strategies) ? original.strategies.map((item) => item.id) : [];
+  const revisedIds = Array.isArray(revisedStrategies) ? revisedStrategies.map((item) => item?.id) : [];
+  const issues = [];
+  if (!Array.isArray(original?.objectives) || !Array.isArray(original?.strategies)) issues.push('Original Strategist objectives and strategies are required to assemble Revision.');
+  if (new Set(originalIds).size !== originalIds.length) issues.push('Original strategy IDs must be unique before Revision assembly.');
+  if (!Array.isArray(revisedStrategies) || revisedStrategies.length !== originalIds.length) issues.push('Revision must produce exactly one revised strategy for each original strategy.');
+  const duplicateIds = [...new Set(revisedIds.filter((id, index) => revisedIds.indexOf(id) !== index))];
+  const missingIds = originalIds.filter((id) => !revisedIds.includes(id));
+  const unknownIds = revisedIds.filter((id) => !originalIds.includes(id));
+  if (duplicateIds.length) issues.push(`Revision produced duplicate strategy IDs: ${duplicateIds.join(', ')}.`);
+  if (missingIds.length) issues.push(`Revision omitted original strategy IDs: ${missingIds.join(', ')}.`);
+  if (unknownIds.length) issues.push(`Revision produced unknown strategy IDs: ${[...new Set(unknownIds)].join(', ')}.`);
+  if (issues.length) throw new OllamaError(issues.join(' '), 'AGENT_VALIDATION', 502);
+
+  const idsMatchByPosition = revisedStrategies.every((strategy, index) => strategy.id === originalIds[index]);
+  if (!idsMatchByPosition) throw new OllamaError('Revision strategy outputs do not match their authoritative original strategy IDs in order.', 'AGENT_VALIDATION', 502);
+  return {
+    objectives: structuredClone(original.objectives),
+    strategies: original.strategies.map((strategy, index) => ({ ...revisedStrategies[index], id: strategy.id })),
+    ...metadata,
+    ...(Array.isArray(challenges) && challenges.length
+      ? { responseToCriticism: buildResponseToCriticism(challenges, challengeResolutions) }
+      : {}),
+    challengeResolutions,
+  };
+}
+
+function simulatorClassificationIssues(output, schema, strategyIds) {
+  const issues = schemaOutputIssues(schema, output);
+  if (issues.length) return issues;
+  const excludedIds = output.excludedStrategies.map((item) => item.strategyId);
+  const allIds = [...output.viableStrategyIds, ...excludedIds];
+  const duplicates = [...new Set(allIds.filter((id, index) => allIds.indexOf(id) !== index))];
+  const missing = strategyIds.filter((id) => !allIds.includes(id));
+  const unknown = [...new Set(allIds.filter((id) => !strategyIds.includes(id)))];
+  if (duplicates.length) issues.push(`Simulator classification must classify each revised strategy exactly once. Duplicates: ${duplicates.join(', ')}.`);
+  if (missing.length) issues.push(`Simulator classification omitted revised strategies: ${missing.join(', ')}.`);
+  if (unknown.length) issues.push(`Simulator classification used unknown revised strategy IDs: ${unknown.join(', ')}.`);
+  if (!output.viableStrategyIds.includes(output.strongestOption)) issues.push('Simulator strongestOption must be one of the classified viable strategies.');
+  const weakReasons = output.excludedStrategies.filter((item) => item.reason.trim().length < 20).map((item) => item.strategyId);
+  if (weakReasons.length) issues.push(`Every excluded strategy requires a meaningful reason of at least 20 characters: ${weakReasons.join(', ')}.`);
+  return issues;
+}
+
+function simulatorScenarioIssues(output, schema, viableIds, expectedType) {
+  const issues = schemaOutputIssues(schema, output);
+  if (issues.length) return issues;
+  if (output.type !== expectedType) issues.push(`Simulator scenario component must return type "${expectedType}".`);
+  const ids = output.strategyOutcomes.map((item) => item.strategyId);
+  const duplicates = [...new Set(ids.filter((id, index) => ids.indexOf(id) !== index))];
+  const missing = viableIds.filter((id) => !ids.includes(id));
+  const unknown = [...new Set(ids.filter((id) => !viableIds.includes(id)))];
+  if (duplicates.length) issues.push(`${expectedType} scenario repeats strategy outcomes: ${duplicates.join(', ')}.`);
+  if (missing.length) issues.push(`${expectedType} scenario omitted viable strategy outcomes: ${missing.join(', ')}.`);
+  if (unknown.length) issues.push(`${expectedType} scenario includes non-viable strategy outcomes: ${unknown.join(', ')}.`);
+  return issues;
+}
+
+export function assembleSimulatorOutput(strategyIds, classification, scenarios) {
+  const classificationSchema = simulatorClassificationSchemaForStrategyIds(strategyIds);
+  const classificationIssues = simulatorClassificationIssues(classification, classificationSchema, strategyIds);
+  if (classificationIssues.length) throw new OllamaError(`Simulator component classification failed validation. ${classificationIssues.slice(0, 4).join('; ')}`, 'AGENT_VALIDATION', 502);
+  const expectedTypes = ['optimistic', 'realistic', 'pessimistic'];
+  if (!Array.isArray(scenarios) || scenarios.length !== expectedTypes.length) {
+    throw new OllamaError('Simulator component assembly requires exactly three scenarios.', 'AGENT_VALIDATION', 502);
+  }
+  for (let index = 0; index < expectedTypes.length; index += 1) {
+    const scenarioSchema = simulatorScenarioSchemaForType(classification.viableStrategyIds, expectedTypes[index]);
+    const issues = simulatorScenarioIssues(scenarios[index], scenarioSchema, classification.viableStrategyIds, expectedTypes[index]);
+    if (issues.length) throw new OllamaError(`Simulator component ${expectedTypes[index]} failed validation. ${issues.slice(0, 4).join('; ')}`, 'AGENT_VALIDATION', 502);
+  }
+  return { ...structuredClone(classification), scenarios: structuredClone(scenarios) };
+}
+
+function judgeDisagreementCandidates(outputs, recommendedStrategyId) {
+  const ranking = rankAnalystEvaluations(outputs.analyst.evaluations);
+  const leaders = ranking.filter((item) => item.rank === 1).map((item) => item.strategyId).sort();
+  return [
+    { stage: 'strategist', ids: [outputs.strategist.recommendedStrategyId] },
+    { stage: 'analyst', ids: leaders },
+    { stage: 'revision', ids: [outputs.revision.recommendedStrategyId] },
+    { stage: 'simulator', ids: [outputs.simulator.strongestOption] },
+  ].filter((candidate) => candidate.ids.length && !candidate.ids.includes(recommendedStrategyId));
+}
+
+function judgeSelectionIssues(selection, schema, outputs) {
+  const recommendationIssues = judgeRecommendationIssues(selection, { revision: outputs.revision, analyst: outputs.analyst });
+  if (recommendationIssues.length) return recommendationIssues;
+  const issues = schemaOutputIssues(schema, selection);
+  if (issues.length) return issues;
+  const revisedIds = outputs.revision.strategies.map((item) => item.id);
+  const matches = outputs.analyst.evaluations.filter((item) => item.strategyId === selection.recommendedStrategyId);
+  if (!revisedIds.includes(selection.recommendedStrategyId)) issues.push(`Judge recommendation must use one revised strategy ID: ${revisedIds.join(', ')}.`);
+  if (matches.length !== 1) issues.push(`Judge recommendation must map to exactly one Analyst evaluation; found ${matches.length}.`);
+  const leaderIds = rankAnalystEvaluations(outputs.analyst.evaluations).filter((item) => item.rank === 1).map((item) => item.strategyId);
+  if (matches.length === 1 && !leaderIds.includes(selection.recommendedStrategyId) && selection.overrideReason.trim().length < 24) {
+    issues.push('Judge must explain an Analyst ranking override in at least 24 characters.');
+  }
+  return issues;
+}
+
+function judgeAlternativesIssues(component, schema, revisedIds, selectedId) {
+  const issues = schemaOutputIssues(schema, component);
+  if (issues.length) return issues;
+  const ids = component.alternatives.map((item) => item.strategyId);
+  const expected = revisedIds.filter((id) => id !== selectedId);
+  const duplicates = [...new Set(ids.filter((id, index) => ids.indexOf(id) !== index))];
+  const missing = expected.filter((id) => !ids.includes(id));
+  const unknown = [...new Set(ids.filter((id) => !expected.includes(id)))];
+  if (duplicates.length) issues.push(`Judge alternatives repeated strategy IDs: ${duplicates.join(', ')}.`);
+  if (missing.length) issues.push(`Judge alternatives omitted revised strategies: ${missing.join(', ')}.`);
+  if (unknown.length) issues.push(`Judge alternatives included the recommendation or unknown IDs: ${unknown.join(', ')}.`);
+  return issues;
+}
+
+function judgeDisagreementIssues(component, schema, candidates) {
+  const issues = schemaOutputIssues(schema, component);
+  if (issues.length) return issues;
+  const rows = component.agentDisagreements;
+  const stages = rows.map((item) => item.stage);
+  const duplicates = [...new Set(stages.filter((stage, index) => stages.indexOf(stage) !== index))];
+  if (duplicates.length) issues.push(`Judge repeated disagreement stages: ${duplicates.join(', ')}.`);
+  if (rows.length !== candidates.length || candidates.some((candidate) => !stages.includes(candidate.stage))) {
+    issues.push('Judge must include exactly one explanation for each earlier agent position that differs.');
+  }
+  for (const candidate of candidates) {
+    const row = rows.find((item) => item.stage === candidate.stage);
+    if (!row) continue;
+    if (row.preferredStrategyIds.length !== candidate.ids.length || candidate.ids.some((id) => !row.preferredStrategyIds.includes(id))) {
+      issues.push(`Judge disagreement for ${candidate.stage} must preserve the authoritative preferred strategy IDs: ${candidate.ids.join(', ')}.`);
+    }
+    if (row.resolution.trim().length < 20) issues.push(`Judge disagreement for ${candidate.stage} requires a meaningful explanation.`);
+  }
+  return issues;
+}
+
+export function assembleJudgeOutput(components, analyst) {
+  const output = {
+    ...components.summary,
+    ...components.confidenceReasons,
+    recommendedStrategyId: components.selection.recommendedStrategyId,
+    alternatives: components.alternatives.alternatives,
+    riskAnalysis: components.risks.riskAnalysis,
+    assumptions: components.assumptions.assumptions,
+    uncertainties: components.assumptions.uncertainties,
+    actionPlan: components.actions.actionPlan,
+    agentDisagreements: components.disagreements.agentDisagreements,
+    analystScoreReview: { overrideReason: components.selection.overrideReason },
+  };
+  return normalizeJudgeScoreReview(output, analyst);
+}
 
 function diagnosticShape(value, schema, depth = 0) {
   if (depth > 8) return '[depth limit]';
@@ -56,16 +342,51 @@ function logJudgeDiagnostic({ decisionId, attemptNumber, phase, event, schema })
   } catch { /* Private diagnostics must never interrupt a decision. */ }
 }
 
+function logDevilsAdvocateDiagnostic({ decisionId, runId, runNumber, segmentId, attemptNumber, phase, event }) {
+  try {
+    const knownReasons = new Set(['stop', 'length', 'tool_calls']);
+    const knownParseCodes = new Set(['OLLAMA_EMPTY', 'OLLAMA_MALFORMED_JSON', 'OLLAMA_TRUNCATED', 'OLLAMA_UNEXPECTED']);
+    const knownResponseKinds = new Set([
+      'missing-content', 'empty', 'json-array', 'json-object', 'json-null', 'json-string', 'json-number', 'json-boolean',
+      'fenced-or-markdown', 'object-like-text', 'array-like-text', 'non-json-text',
+    ]);
+    console.warn('[forkcast-devils-advocate-diagnostic]', JSON.stringify({
+      timestamp: new Date().toISOString(),
+      decisionId,
+      runId,
+      runNumber,
+      stage: 'devilsAdvocate',
+      segmentId: segmentId ?? null,
+      phase,
+      attemptNumber,
+      requestedNumPredict: event.numPredict ?? null,
+      eval_count: Number.isFinite(event.evalCount) ? event.evalCount : null,
+      doneReason: knownReasons.has(event.doneReason) ? event.doneReason : 'other',
+      responseKind: knownResponseKinds.has(event.responseKind) ? event.responseKind : 'other',
+      parseCode: knownParseCodes.has(event.parseCode) ? event.parseCode : null,
+      validJson: event.validJson === true,
+      parsedObject: event.parsedObject === true,
+      contentLength: Number.isSafeInteger(event.contentLength) && event.contentLength >= 0 ? event.contentLength : null,
+      typeShape: event.typeShape ?? null,
+    }));
+  } catch { /* Private diagnostics must never interrupt a decision. */ }
+}
+
 function logInferenceTelemetry(decisionId, event) {
   try {
     const finiteOrNull = (value) => Number.isFinite(value) && value >= 0 ? value : null;
     const allowedReasons = new Set(['stop', 'length', 'tool_calls']);
     console.info('[forkcast-inference-telemetry]', JSON.stringify({
+      timestamp: event.timestamp ?? new Date().toISOString(),
       decisionId,
+      runId: event.runId ?? null,
+      runNumber: event.runNumber ?? null,
       stage: event.stage,
+      segmentId: event.segmentId ?? null,
       phase: event.phase,
       attemptNumber: event.attemptNumber,
       providerAttemptNumber: event.providerAttemptNumber ?? event.attemptNumber,
+      num_predict: finiteOrNull(event.num_predict),
       prompt_eval_count: finiteOrNull(event.prompt_eval_count),
       eval_count: finiteOrNull(event.eval_count),
       prompt_eval_duration: finiteOrNull(event.prompt_eval_duration),
@@ -91,6 +412,22 @@ function summarizeStrategies(output, count = 6) {
   };
 }
 
+function summarizeRevisionSource(output) {
+  return {
+    objectives: output.objectives,
+    knownFacts: snippets(output.knownFacts, 4, 120),
+    assumptions: snippets(output.assumptions, 4, 120),
+    recommendedStrategyId: output.recommendedStrategyId,
+    strategies: output.strategies.map(({ id, title, description, rationale, tradeoffs = [] }) => ({
+      id,
+      title: clip(title, 100),
+      description: clip(description, 450),
+      rationale: clip(rationale, 120),
+      tradeoffs: snippets(tradeoffs, 2, 100),
+    })),
+  };
+}
+
 function summarizeAnalysis(output, count = 6) {
   return {
     evaluations: output.evaluations.slice(0, count).map((item) => ({
@@ -104,10 +441,15 @@ function summarizeAnalysis(output, count = 6) {
 function summarizeChallenges(output, count = 12) {
   return {
     challenges: output.challenges.slice(0, count).map((item) => ({
-      challengeId: item.challengeId, strategyId: item.strategyId, weakness: item.weakness, failureCondition: item.failureCondition,
-      counterargument: item.counterargument, mitigation: item.mitigation,
+      challengeId: item.challengeId,
+      strategyId: item.strategyId,
+      weakness: item.weakness,
+      failureCondition: item.failureCondition,
+      counterargument: item.counterargument,
+      mitigation: item.mitigation,
     })),
-    blindSpots: snippets(output.blindSpots, 3), alternativeInterpretation: clip(output.alternativeInterpretation, 260),
+    blindSpots: snippets(output.blindSpots, 3),
+    alternativeInterpretation: clip(output.alternativeInterpretation, 260),
     assumptionsToTest: snippets(output.assumptionsToTest, 3),
   };
 }
@@ -212,25 +554,142 @@ function outputIssues(stage, output, previous) {
   return schemaIssues.length ? schemaIssues : workflowOutputIssues(stage, output, previous);
 }
 
+function devilsAdvocateFingerprint(context, outputs, settings) {
+  return createHash('sha256').update(JSON.stringify({
+    decision: context.decision,
+    title: context.title,
+    context: context.context,
+    objectives: context.objectives,
+    constraints: context.constraints,
+    model: settings.model,
+    style: settings.style,
+    strategist: outputs.strategist,
+    analyst: outputs.analyst,
+  })).digest('hex');
+}
+
+export function assembleDevilsAdvocateOutput(strategies, challengeSegments, metadata) {
+  if (!Array.isArray(strategies) || !Array.isArray(challengeSegments) || !metadata || typeof metadata !== 'object') {
+    throw new OllamaError("Devil's Advocate segments are incomplete and cannot be assembled.", 'AGENT_VALIDATION', 502);
+  }
+  const strategyIds = strategies.map((strategy) => strategy?.id);
+  const challenges = challengeSegments.flatMap((segment) => Array.isArray(segment?.challenges) ? segment.challenges : []);
+  const receivedIds = challenges.map((challenge) => challenge?.strategyId);
+  const duplicates = [...new Set(receivedIds.filter((id, index) => receivedIds.indexOf(id) !== index))];
+  const unknown = [...new Set(receivedIds.filter((id) => !strategyIds.includes(id)))];
+  const missing = strategyIds.filter((id) => !receivedIds.includes(id));
+  if (duplicates.length || unknown.length || missing.length || challenges.length !== strategyIds.length) {
+    const details = [
+      duplicates.length ? `duplicate strategy challenges: ${duplicates.join(', ')}` : null,
+      unknown.length ? `unknown strategy IDs: ${unknown.join(', ')}` : null,
+      missing.length ? `missing strategy challenges: ${missing.join(', ')}` : null,
+    ].filter(Boolean).join('; ');
+    throw new OllamaError(`Devil's Advocate segment coverage failed${details ? `: ${details}` : '.'}`, 'AGENT_VALIDATION', 502);
+  }
+  const orderedChallenges = strategyIds.map((strategyId, index) => {
+    const challenge = challenges.find((item) => item.strategyId === strategyId);
+    return { ...challenge, challengeId: `challenge-${String(index + 1).padStart(2, '0')}` };
+  });
+  return {
+    challenges: orderedChallenges,
+    blindSpots: metadata.blindSpots,
+    alternativeInterpretation: metadata.alternativeInterpretation,
+    assumptionsToTest: metadata.assumptionsToTest,
+  };
+}
+
+function devilsAdvocateSegmentIssues(value, schema, strategyIds) {
+  const issues = schemaOutputIssues(schema, value);
+  if (issues.length || !Array.isArray(value?.challenges)) return issues;
+  const received = value.challenges.map((challenge) => challenge.strategyId);
+  const duplicates = [...new Set(received.filter((id, index) => received.indexOf(id) !== index))];
+  const unknown = [...new Set(received.filter((id) => !strategyIds.includes(id)))];
+  const missing = strategyIds.filter((id) => !received.includes(id));
+  for (const id of duplicates) {
+    const duplicateIndex = received.indexOf(id, received.indexOf(id) + 1);
+    issues.push(`output.challenges[${duplicateIndex}].strategyId must be unique; use each supplied strategy ID exactly once.`);
+  }
+  for (const id of unknown) {
+    const index = received.indexOf(id);
+    issues.push(`output.challenges[${index}].strategyId must reference an allowed supplied strategy ID; received "${id}".`);
+  }
+  if (missing.length) issues.push(`output.challenges is missing supplied strategy IDs: ${missing.join(', ')}.`);
+  return issues;
+}
+
 const devilAdvocateRepairFields = [
   ['challenges', 'A non-empty array (1–12) of concrete challenge objects; include at least one valid challenge for every supplied strategy ID. Each object must contain strategyId (the exact supplied ID), weakness, failureCondition, counterargument, and mitigation.'],
   ['blindSpots', 'An array of up to 12 strings describing relevant overlooked considerations or risks not already captured by the listed challenges.'],
-  ['alternativeInterpretation', 'A non-empty string (up to 2,000 characters) describing a plausible alternative interpretation of the decision or evidence.'],
+  ['alternativeInterpretation', 'A substantive, non-whitespace string (up to 2,000 characters) explaining a genuinely different interpretation of the decision or situation, not just restating a listed challenge.'],
   ['assumptionsToTest', 'An array of up to 12 strings naming uncertain assumptions that should be checked before relying on the strategies.'],
 ];
 
-function devilAdvocateRepairInstructions(output, issues) {
+function validationIssuePath(issue) {
+  return issue.match(/^(output(?:\.[A-Za-z_$][\w$]*|\[\d+\])*)\s+(?:is required|is not an allowed field|is unresolved placeholder text|must\b|contains\b)/)?.[1] ?? null;
+}
+
+function pathTokens(path) {
+  const tokens = [];
+  const expression = /\.([A-Za-z_$][\w$]*)|\[(\d+)\]/g;
+  for (const match of path.slice('output'.length).matchAll(expression)) tokens.push(match[1] ?? Number(match[2]));
+  return tokens;
+}
+
+function schemaAtPath(schema, tokens) {
+  let current = schema;
+  for (const token of tokens) {
+    current = typeof token === 'number' ? current?.items : current?.properties?.[token];
+    if (!current) return null;
+  }
+  return current;
+}
+
+function expectedSchemaType(schema) {
+  if (!schema) return 'no value is allowed at this path';
+  if (schema.type === 'string') {
+    return `${schema.minLength ? 'non-empty ' : ''}string${schema.maxLength ? ` (at most ${schema.maxLength} characters)` : ''}`;
+  }
+  if (schema.type === 'array') {
+    const count = `${schema.minItems ?? 0}–${schema.maxItems ?? 'unbounded'} items`;
+    return `array (${count}); each item must be ${expectedSchemaType(schema.items)}`;
+  }
+  if (schema.type === 'object') {
+    return `object with only these properties: ${Object.keys(schema.properties ?? {}).join(', ')}; required properties: ${(schema.required ?? []).join(', ')}`;
+  }
+  if (schema.type === 'number') return `number${schema.minimum !== undefined || schema.maximum !== undefined ? ` (${schema.minimum ?? '-∞'} to ${schema.maximum ?? '∞'})` : ''}`;
+  return schema.type ?? 'the schema-defined value';
+}
+
+function repairIssueDescription(issue, schema) {
+  const path = validationIssuePath(issue);
+  if (!path) return null;
+  const pathSchema = schemaAtPath(schema, pathTokens(path));
+  if (/is not an allowed field/.test(issue)) return `${path}: this property is not allowed; omit it from the corrected object.`;
+  const expected = expectedSchemaType(pathSchema);
+  const invalidArrayString = /\[\d+\]$/.test(path) && pathSchema?.type === 'string';
+  const correction = invalidArrayString
+    ? 'Replace the omitted invalid entry with a valid non-empty string grounded in the supplied decision context.'
+    : pathSchema?.type === 'string'
+      ? 'Provide a valid non-empty string grounded in the supplied decision context.'
+      : 'Provide a value matching this schema type, using only supplied decision evidence.';
+  return `${path}: ${issue.slice(path.length).trim()}; expected ${expected}. ${correction}`;
+}
+
+function devilAdvocateRepairInstructions(output, issues, schema) {
   const checklist = devilAdvocateRepairFields.map(([name, description]) => {
-    const hasIssue = issues.some((issue) => issue.startsWith(`output.${name}`) ||
-      (name === 'challenges' && issue.startsWith("Devil's Advocate")));
+    const hasIssue = issues.some((issue) => {
+      const path = validationIssuePath(issue);
+      return path === `output.${name}` || path?.startsWith(`output.${name}.`) || path?.startsWith(`output.${name}[`) ||
+        (name === 'challenges' && issue.startsWith("Devil's Advocate"));
+    });
     const status = !Object.hasOwn(output ?? {}, name) ? 'MISSING' : hasIssue ? 'INVALID' : 'PRESENT — preserve and verify';
     return `- ${name} [${status}]: ${description}`;
   }).join('\n');
-  const nestedIssues = issues.filter((issue) => /^output\.challenges\[\d+\]\./.test(issue));
-  const nestedPaths = nestedIssues.length
-    ? `\nExact nested challenge paths to correct:\n${nestedIssues.map((issue) => `- ${issue}`).join('\n')}`
+  const pathInstructions = issues.map((issue) => repairIssueDescription(issue, schema)).filter(Boolean);
+  const pathSection = pathInstructions.length
+    ? `\nValidation paths and exact corrections:\n${pathInstructions.map((description) => `- ${description}`).join('\n')}`
     : '';
-  return `Devil's Advocate repair instructions (not output fields): the serialized decision context is input data, not an output template. Do not copy context-only properties into the response. Output only these four allowed top-level properties: challenges, blindSpots, alternativeInterpretation, assumptionsToTest. Invalid or unknown properties must not appear in the corrected response. Correct the complete Devil's Advocate JSON object using the original decision context and all supplied strategies. Required top-level property checklist:\n${checklist}\nDo not rename, omit, or invent schema properties. Keep every supplied strategy ID exact, and challenge every supplied strategy at least once. Every challenge object must include all schema-required fields: strategyId, weakness, failureCondition, counterargument, and mitigation. Return the complete corrected JSON object, not a partial patch. Preserve valid content and instructions from the original prompt; use only supplied facts and do not replace missing information with invented claims.${nestedPaths}`;
+  return `Devil's Advocate repair instructions (not output fields): the serialized decision context is input data, not an output template. Do not copy context-only properties into the response. Output only these four allowed top-level properties: challenges, blindSpots, alternativeInterpretation, assumptionsToTest. Invalid or unknown properties must not appear in the corrected response. Correct the complete Devil's Advocate JSON object using the original decision context and all supplied strategies. Required top-level property checklist:\n${checklist}${pathSection}\nFor every listed issue, do not reproduce the omitted invalid value. Correct only invalid or missing values and preserve all valid prior content. Do not rename, omit, or invent schema properties. Keep every supplied strategy ID exact, and challenge every supplied strategy at least once. Every challenge object must include all schema-required fields: strategyId, weakness, failureCondition, counterargument, and mitigation. Return a complete corrected JSON object, not a partial patch; it must match the supplied schema. Preserve the original decision context and instructions; use only supplied facts and do not fabricate analysis.`;
 }
 
 function schemaKnownProjection(schema, value, path, excludedPaths) {
@@ -252,12 +711,92 @@ function schemaKnownProjection(schema, value, path, excludedPaths) {
   return value;
 }
 
-function previousResponseForRepair(stage, output) {
-  if (stage !== 'devilsAdvocate') return JSON.stringify(output);
+function valueAtPath(value, tokens) {
+  let current = value;
+  for (const token of tokens) current = current?.[token];
+  return current;
+}
+
+function issuePathsToOmit(issues, schema, output) {
+  const paths = [];
+  for (const issue of issues) {
+    const path = validationIssuePath(issue);
+    if (!path || path === 'output') continue;
+    const tokens = pathTokens(path);
+    const pathSchema = schemaAtPath(schema, tokens);
+    const tooFew = issue.match(/must contain at least (\d+) items/);
+    if (tooFew && pathSchema?.type === 'array') continue;
+    const tooMany = issue.match(/must contain at most (\d+) items/);
+    if (tooMany && pathSchema?.type === 'array') {
+      const values = valueAtPath(output, tokens);
+      const limit = Number(tooMany[1]);
+      if (Array.isArray(values)) {
+        const invalidIndexes = new Set(issues.map(validationIssuePath).filter((itemPath) => itemPath?.startsWith(`${path}[`))
+          .map((itemPath) => Number(itemPath.match(/\[(\d+)\]/)?.[1])).filter(Number.isInteger));
+        let projectedLength = values.length - invalidIndexes.size;
+        for (let index = values.length - 1; projectedLength > limit && index >= 0; index -= 1) {
+          if (invalidIndexes.has(index)) continue;
+          paths.push(`${path}[${index}]`);
+          projectedLength -= 1;
+        }
+      }
+      continue;
+    }
+    paths.push(path);
+  }
+  return [...new Set(paths)];
+}
+
+function issueOmissionTree(paths) {
+  const root = { remove: false, children: new Map() };
+  for (const path of paths) {
+    const tokens = pathTokens(path);
+    if (!tokens.length) continue;
+    let node = root;
+    for (const token of tokens) {
+      const key = String(token);
+      if (!node.children.has(key)) node.children.set(key, { remove: false, children: new Map() });
+      node = node.children.get(key);
+    }
+    node.remove = true;
+    node.children.clear();
+  }
+  return root;
+}
+
+function pruneInvalidProjection(value, node) {
+  if (node?.remove) return undefined;
+  if (Array.isArray(value)) {
+    return value.flatMap((item, index) => {
+      const child = node?.children.get(String(index));
+      if (child?.remove) return [];
+      return [pruneInvalidProjection(item, child)];
+    });
+  }
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).flatMap(([key, item]) => {
+      const child = node?.children.get(key);
+      if (child?.remove) return [];
+      return [[key, pruneInvalidProjection(item, child)]];
+    }));
+  }
+  return value;
+}
+
+function previousResponseForRepair(stage, output, schema, issues = []) {
   const excludedPaths = [];
-  const knownFields = schemaKnownProjection(outputSchemas.devilsAdvocate, output, 'output', excludedPaths);
+  let knownFields = schemaKnownProjection(schema, output, 'output', excludedPaths);
+  const invalidPaths = [];
+  if (stage === 'devilsAdvocate') {
+    invalidPaths.push(...issuePathsToOmit(issues, schema, output));
+    knownFields = pruneInvalidProjection(knownFields, issueOmissionTree(invalidPaths));
+  } else if (stage === 'strategist') {
+    invalidPaths.push(...issues.map((issue) => issue.match(/^(output\.strategies\[\d+\]\.title) must end in a complete word/)?.[1]).filter(Boolean));
+    knownFields = pruneInvalidProjection(knownFields, issueOmissionTree(invalidPaths));
+  }
   const excluded = [...new Set(excludedPaths)];
-  return `${JSON.stringify(knownFields)}\nUnknown properties excluded from this repair context (do not include them in the corrected response): ${JSON.stringify(excluded)}. This projection is prompt context only; the original model response remains subject to full schema and semantic validation.`;
+  const omittedInvalidPaths = [...new Set(invalidPaths)];
+  return `${JSON.stringify(knownFields)}\nInvalid or missing response paths excluded from this repair projection: ${JSON.stringify(omittedInvalidPaths)}. Do not reproduce omitted invalid values in the corrected response. Unknown properties excluded from this repair context (do not include them in the corrected response): ${JSON.stringify(excluded)}. This projection is prompt context only; the original model response remains subject to full schema and semantic validation.`;
 }
 
 function strategyTracking(strategist, revision) {
@@ -307,8 +846,61 @@ function buildReport(outputs, tracking) {
 
 function abortError() { return new OllamaError('Analysis cancelled.', 'CANCELLED', 499); }
 
+function judgeStrategyEvidence(outputs, strategyId) {
+  const original = outputs.strategist.strategies.find((item) => item.id === strategyId);
+  const revised = outputs.revision.strategies.find((item) => item.id === strategyId);
+  const evaluation = outputs.analyst.evaluations.find((item) => item.strategyId === strategyId);
+  const ranking = rankAnalystEvaluations(outputs.analyst.evaluations);
+  const rank = ranking.find((item) => item.strategyId === strategyId)?.rank;
+  const resolutions = new Map(outputs.revision.challengeResolutions.map((item) => [item.challengeId, item]));
+  const challenges = outputs.devilsAdvocate.challenges.filter((item) => item.strategyId === strategyId).slice(0, 2).map((item) => {
+    const resolution = resolutions.get(item.challengeId);
+    return {
+      challengeId: item.challengeId,
+      weakness: clip(item.weakness, 100),
+      failureCondition: clip(item.failureCondition, 90),
+      disposition: resolution?.disposition ?? 'unavailable',
+      resolution: clip(resolution?.rationale, 90),
+    };
+  });
+  const scenarios = outputs.simulator.scenarios.map((scenario) => {
+    const outcome = scenario.strategyOutcomes.find((item) => item.strategyId === strategyId);
+    return outcome ? { type: scenario.type, outcome: clip(outcome.outcome, 100), earlyWarnings: snippets(outcome.earlyWarnings, 1, 70) } : { type: scenario.type, excluded: true };
+  });
+  const exclusion = outputs.simulator.excludedStrategies.find((item) => item.strategyId === strategyId);
+  return {
+    id: strategyId,
+    name: revised?.title ?? original?.title ?? strategyId,
+    original: { description: clip(original?.description, 130), rationale: clip(original?.rationale, 100) },
+    revised: { description: clip(revised?.description, 170), rationale: clip(revised?.rationale, 120), tradeoffs: snippets(revised?.tradeoffs, 2, 70) },
+    analyst: evaluation ? { score: evaluation.score, rank, strengths: snippets(evaluation.strengths, 1, 90), risks: snippets(evaluation.risks, 1, 90) } : null,
+    simulation: {
+      viable: outputs.simulator.viableStrategyIds.includes(strategyId),
+      exclusionReason: clip(exclusion?.reason, 100),
+      scenarios,
+    },
+    challenges,
+  };
+}
+
+function componentPrompt(agent, name, task, context, style) {
+  return basePrompt({ ...agent, name, task }, context, style);
+}
+
+function judgePrompt(name, task, context, style) {
+  return componentPrompt(agents.judge, name, task, context, style);
+}
+
+function simulatorPrompt(name, task, context, style) {
+  return componentPrompt(agents.simulator, name, task, context, style);
+}
+
 export class DecisionOrchestrator {
-  constructor({ store, ollama }) { this.store = store; this.ollama = ollama; }
+  constructor({ store, ollama }) {
+    this.store = store;
+    this.ollama = ollama;
+    this.devilsAdvocateSegmentCache = new Map();
+  }
 
   start(input) {
     const id = randomUUID();
@@ -316,7 +908,7 @@ export class DecisionOrchestrator {
     const record = {
       id, title: input.title.trim(), question: input.question.trim(), context: input.context?.trim() ?? '',
       objectives: input.objectives?.trim() ?? '', constraints: input.constraints ?? [], alternatives: input.alternatives ?? [],
-      createdAt: now, updatedAt: now, integrityVersion: 2,
+      createdAt: now, updatedAt: now, startedAt: now, integrityVersion: 3,
       status: 'running', currentStage: 'strategist', stages: structuredClone(waitingStages), report: null,
     };
     const job = { id, controller: new AbortController(), events: [], clients: new Set(), done: false, record };
@@ -328,7 +920,179 @@ export class DecisionOrchestrator {
     });
   }
 
+  async rerun(id, input) {
+    if (this.jobs.has(id) || this.rerunLocks.has(id)) {
+      const error = new Error('This decision is already running.');
+      error.statusCode = 409;
+      throw error;
+    }
+
+    this.rerunLocks.add(id);
+
+    try {
+      const existing = await this.store.getDecision(id);
+
+      if (!existing) return null;
+
+      this.devilsAdvocateSegmentCache.delete(id);
+
+      if (existing.status === 'running') {
+        const error = new Error('This decision is already running.');
+        error.statusCode = 409;
+        throw error;
+      }
+
+      const previousRuns = Array.isArray(existing.runHistory) ? existing.runHistory : [];
+
+      const previousRun = {
+        runNumber: previousRuns.length + 1,
+        startedAt: existing.startedAt ?? existing.createdAt,
+        completedAt: existing.completedAt ?? null,
+        status: existing.status,
+        inputs: {
+          title: existing.title,
+          question: existing.question,
+          context: existing.context ?? '',
+          objectives: existing.objectives ?? '',
+          constraints: structuredClone(existing.constraints ?? []),
+          alternatives: structuredClone(existing.alternatives ?? []),
+        },
+        stages: structuredClone(existing.stages ?? {}),
+        report: structuredClone(existing.report ?? null),
+        error: existing.error ?? null,
+        strategyTracking: structuredClone(existing.strategyTracking ?? null),
+      };
+
+      const now = new Date().toISOString();
+
+      const updated = await this.store.updateDecision(id, {
+        title: input.title.trim(),
+        question: input.question.trim(),
+        context: input.context?.trim() ?? '',
+        objectives: input.objectives?.trim() ?? '',
+        constraints: input.constraints ?? [],
+        alternatives: input.alternatives ?? [],
+        runHistory: [...previousRuns, previousRun],
+        startedAt: now,
+        completedAt: null,
+        error: null,
+        strategyTracking: null,
+        status: 'running',
+        currentStage: 'strategist',
+        stages: structuredClone(waitingStages),
+        report: null,
+      });
+
+      if (!updated) return null;
+
+      const job = {
+        id,
+        controller: new AbortController(),
+        events: [],
+        clients: new Set(),
+        done: false,
+        record: updated,
+      };
+
+      this.jobs.set(id, job);
+      this.publish(job, 'started', {
+        decisionId: id,
+        title: updated.title,
+        rerun: true,
+        runNumber: previousRuns.length + 2,
+      });
+
+      void this.execute(job);
+      return updated;
+    } finally {
+      this.rerunLocks.delete(id);
+    }
+  }
+
+  async retryFailedStage(id) {
+    if (this.jobs.has(id) || this.rerunLocks.has(id)) {
+      const error = new Error('This decision is already running.');
+      error.statusCode = 409;
+      throw error;
+    }
+    this.rerunLocks.add(id);
+    try {
+      const existing = await this.store.getDecision(id);
+      if (!existing) return null;
+      if (existing.status !== 'failed') {
+        const error = new Error('Only a failed decision can retry from its failed stage.');
+        error.statusCode = 409;
+        throw error;
+      }
+
+      const failedIndex = sequence.findIndex((stage) => existing.stages?.[stage]?.status === 'failed');
+      if (failedIndex < 0 || sequence.slice(failedIndex + 1).some((stage) => existing.stages?.[stage]?.status === 'completed')) {
+        const error = new Error('This decision has no safe failed-stage boundary to retry.');
+        error.statusCode = 409;
+        throw error;
+      }
+
+      const outputs = {};
+      for (let index = 0; index < failedIndex; index += 1) {
+        const stage = sequence[index];
+        const savedStage = existing.stages?.[stage];
+        if (savedStage?.status !== 'completed' || !savedStage.output) {
+          const error = new Error(`Cannot retry ${sequence[failedIndex]} because completed stage ${stage} has no saved output.`);
+          error.statusCode = 409;
+          throw error;
+        }
+        outputs[stage] = structuredClone(savedStage.output);
+        const issues = outputIssues(stage, outputs[stage], outputs);
+        if (issues.length) {
+          const error = new Error(`Cannot retry because saved ${stage} output no longer passes workflow validation: ${issues.slice(0, 3).join('; ')}`);
+          error.statusCode = 409;
+          throw error;
+        }
+      }
+
+      const previousRuns = Array.isArray(existing.runHistory) ? existing.runHistory : [];
+      const previousRun = {
+        runNumber: previousRuns.length + 1,
+        startedAt: existing.startedAt ?? existing.createdAt,
+        completedAt: existing.completedAt ?? null,
+        status: existing.status,
+        inputs: {
+          title: existing.title, question: existing.question, context: existing.context ?? '', objectives: existing.objectives ?? '',
+          constraints: structuredClone(existing.constraints ?? []), alternatives: structuredClone(existing.alternatives ?? []),
+        },
+        stages: structuredClone(existing.stages ?? {}), report: structuredClone(existing.report ?? null),
+        error: existing.error ?? null, strategyTracking: structuredClone(existing.strategyTracking ?? null),
+      };
+      const stages = structuredClone(existing.stages);
+      for (let index = failedIndex; index < sequence.length; index += 1) {
+        stages[sequence[index]] = { status: 'waiting', output: null };
+      }
+      const retryTracking = failedIndex > sequence.indexOf('revision')
+        ? strategyTracking(outputs.strategist, outputs.revision)
+        : null;
+      const updated = await this.store.updateDecision(id, {
+        status: 'running', error: null, startedAt: new Date().toISOString(), completedAt: null,
+        currentStage: sequence[failedIndex], stages, report: null,
+        strategyTracking: retryTracking,
+        runHistory: [...previousRuns, previousRun],
+      });
+      if (!updated) return null;
+
+      const job = { id, controller: new AbortController(), events: [], clients: new Set(), done: false, record: updated };
+      this.jobs.set(id, job);
+      this.publish(job, 'started', {
+        decisionId: id, title: updated.title, retryFromStage: sequence[failedIndex],
+        preservedCompletedStages: sequence.slice(0, failedIndex), runNumber: previousRuns.length + 2,
+      });
+      void this.execute(job);
+      return updated;
+    } finally {
+      this.rerunLocks.delete(id);
+    }
+  }
+
   jobs = new Map();
+  rerunLocks = new Set();
 
   publish(job, type, payload) {
     const event = { id: job.events.length + 1, type, at: new Date().toISOString(), ...payload };
@@ -354,18 +1118,527 @@ export class DecisionOrchestrator {
     return true;
   }
 
+  async generateRevision(job, context, outputs, settings, inferenceBase) {
+    const original = outputs.strategist;
+    const challenges = outputs.devilsAdvocate.challenges;
+    const strategyIds = original.strategies.map((item) => item.id);
+    const challengeIds = challenges.map((item) => item.challengeId);
+    const recommendationSchema = revisionRecommendationMetadataSchemaForStrategyIds(strategyIds);
+    const evidenceSchema = revisionEvidenceMetadataSchema();
+    const resolutionSchema = revisionChallengeResolutionSchemaForIds(challengeIds);
+    const inferPart = async (part, phase, prompt, schema, budget, expectedStrategyId) => {
+      if (inferenceBase.signal?.aborted) throw abortError();
+      const options = { ...inferenceBase, schema, numPredict: budget, phase: `${phase}-initial` };
+      try {
+        console.info('[forkcast-prompt-size]', JSON.stringify({
+          stage: 'revision', part, phase: options.phase,
+          promptChars: prompt.length, estimatedPromptTokens: Math.ceil(prompt.length / 4),
+          numPredict: budget,
+        }));
+      } catch { /* Prompt-size diagnostics must never interrupt inference. */ }
+      let output = await this.ollama.chatJSON(prompt, options);
+      let issues = revisionComponentIssues(part, output, schema, outputs, expectedStrategyId);
+      if (issues.length) {
+        this.publish(job, 'stage', {
+          stage: 'revision', status: 'thinking', label: `Correcting Revision ${part}`,
+          repairAttempt: true, validationErrors: issues.slice(0, 8),
+        });
+        const repairPrompt = `${prompt}\n\nSemantic repair: the previous structured object failed these checks:\n${issues.map((issue) => `- ${issue}`).join('\n')}\nReturn a complete corrected JSON object for this component using the original evidence above. Preserve all valid information, correct every listed issue, and follow the exact schema supplied with this request. Do not return a patch, defaults, nulls, or additional fields.`;
+        output = await this.ollama.chatJSON(repairPrompt, { ...options, phase: `${phase}-semantic-repair` });
+        issues = revisionComponentIssues(part, output, schema, outputs, expectedStrategyId);
+      }
+      if (issues.length) {
+        throw new OllamaError(`Strategist Revision ${part} failed validation. ${issues.slice(0, 4).join('; ')}`, 'AGENT_VALIDATION', 502);
+      }
+      return output;
+    };
+
+    const revisedStrategies = [];
+    for (let index = 0; index < original.strategies.length; index += 1) {
+      if (inferenceBase.signal?.aborted) throw abortError();
+      const sourceStrategy = original.strategies[index];
+      const strategyId = sourceStrategy.id;
+      const schema = revisionStrategySchemaForId(strategyId);
+      const analystEvaluation = outputs.analyst.evaluations.find((item) => item.strategyId === strategyId);
+      const strategyChallenges = challenges.filter((item) => item.strategyId === strategyId);
+      const strategyPrompt = basePrompt({
+        ...agents.revision,
+        name: `Strategist · Strategy ${index + 1} Revision`,
+        task: 'Revise only this supplied strategy in light of its Analyst evaluation and Devil’s Advocate challenges. Keep the option’s original purpose unless the evidence justifies a concrete adjustment. Preserve a distinct, actionable plan. Return only one complete strategy object with concise, useful title, description, rationale, and tradeoffs.',
+      }, {
+        decision: context.decision,
+        title: context.title,
+        context: context.context,
+        constraints: context.constraints,
+        originalStrategy: sourceStrategy,
+        authoritativeStrategyId: strategyId,
+        analystEvaluation,
+        devilAdvocateChallenges: strategyChallenges,
+      }, settings.style);
+      const prompt = `${strategyPrompt}\n\nThe schema is supplied in the inference request. Revise only strategy ID ${JSON.stringify(strategyId)}. Return no objectives, recommendation, metadata, challenge resolutions, or other strategy. Use the exact supplied ID; keep the description and rationale concise and concrete, and include all material tradeoffs.`;
+      const revised = await inferPart('strategy', `revision-strategy-${index + 1}`, prompt, schema, revisionStrategyBudget(settings.style), strategyId);
+      revisedStrategies.push({ ...revised, id: strategyId });
+    }
+
+    if (inferenceBase.signal?.aborted) throw abortError();
+    const recommendationPrompt = basePrompt({
+      ...agents.revision,
+      name: 'Strategist · Recommendation Metadata',
+      task: 'Select the revised strategy best supported by the Analyst evidence and concise revised-strategy summaries. Calibrate confidence from 0 to 1. Return only recommendedStrategyId and confidence. Do not generate facts, assumptions, strategies, objectives, or criticism responses.',
+    }, {
+      decision: context.decision,
+      originalRecommendedStrategyId: original.recommendedStrategyId,
+      revisedStrategies: revisedStrategies.map(({ id, title, description }) => ({ id, title, description: clip(description, 240) })),
+      analystEvidence: outputs.analyst.evaluations.map(({ strategyId, score, strengths, risks }) => ({
+        strategyId, score, strengths: snippets(strengths, 1, 90), risks: snippets(risks, 1, 90),
+      })),
+    }, settings.style);
+    const recommendationPromptWithRules = `${recommendationPrompt}\n\nReturn only recommendedStrategyId and confidence. The recommendation must be exactly one authoritative original strategy ID from ${JSON.stringify(strategyIds)}. Confidence must be numeric from 0 to 1.`;
+    const recommendation = await inferPart('metadata-recommendation', 'revision-metadata-recommendation', recommendationPromptWithRules, recommendationSchema, revisionRecommendationBudget(settings.style));
+
+    if (inferenceBase.signal?.aborted) throw abortError();
+    const evidencePrompt = basePrompt({
+      ...agents.revision,
+      name: 'Strategist · Evidence Metadata',
+      task: 'Extract only concise, decision-relevant knownFacts and assumptions. Known facts must be explicitly supported by the decision context or supplied analysis. Assumptions are uncertain conditions that need checking; do not present them as facts. Do not invent evidence or generate strategies, objectives, recommendations, or criticism responses.',
+    }, {
+      decision: clip(context.decision, 1200),
+      context: clip(context.context, 500),
+      constraints: snippets(context.constraints, 3, 100),
+      analystEvidence: {
+        evaluations: outputs.analyst.evaluations.map(({ strategyId, strengths, assumptions, unknowns }) => ({
+          strategyId, strengths: snippets(strengths, 1, 90), assumptions: snippets(assumptions, 1, 90), unknowns: snippets(unknowns, 1, 90),
+        })),
+        keyUnknowns: snippets(outputs.analyst.keyUnknowns, 3, 90),
+      },
+      devilAdvocateFindings: {
+        blindSpots: snippets(outputs.devilsAdvocate.blindSpots, 2, 90),
+        alternativeInterpretation: clip(outputs.devilsAdvocate.alternativeInterpretation, 180),
+        assumptionsToTest: snippets(outputs.devilsAdvocate.assumptionsToTest, 3, 90),
+      },
+    }, settings.style);
+    const evidencePromptWithRules = `${evidencePrompt}\n\nReturn only knownFacts and assumptions. Keep each list to at most four concise, decision-relevant items. Do not infer a fact from an unverified assumption.`;
+    const evidence = await inferPart('metadata-evidence', 'revision-metadata-evidence', evidencePromptWithRules, evidenceSchema, revisionEvidenceBudget(settings.style));
+
+    const metadata = { ...recommendation, ...evidence };
+
+    if (inferenceBase.signal?.aborted) throw abortError();
+    const resolutionsPrompt = basePrompt({
+      ...agents.revision,
+      name: 'Strategist · Challenge Resolution',
+      task: 'Resolve the supplied Devil’s Advocate challenges against the revised strategies. For each challenge, decide whether to accept or reject it and give a specific rationale grounded in the challenge and revision. Do not invent challenge IDs or omit a challenge.',
+    }, {
+      decision: context.decision,
+      objectives: original.objectives,
+      originalStrategies: original.strategies.map(({ id, title }) => ({ id, title })),
+      revisedStrategies,
+      challenges,
+    }, settings.style);
+    const resolutionsPromptWithRules = `${resolutionsPrompt}\n\nReturn only challengeResolutions. Resolve exactly these challenge IDs, once each: ${JSON.stringify(challengeIds)}. Each item must use its exact challengeId, disposition "accepted" or "rejected", and a meaningful rationale of at least 16 characters. Do not add other properties.`;
+    const resolutionResult = await inferPart('resolutions', 'revision-challenge-resolutions', resolutionsPromptWithRules, resolutionSchema, revisionResolutionBudget(settings.style, challengeIds.length));
+    if (inferenceBase.signal?.aborted) throw abortError();
+    return assembleRevisionOutput(original, revisedStrategies, metadata, resolutionResult.challengeResolutions, challenges);
+  }
+
+  async inferComponent(job, stage, component, prompt, schema, budget, inferenceBase, validate) {
+    const componentLabel = `${stageLabel[stage]} component ${component}`;
+    const componentPhase = `${stage}-${component}`;
+    let providerAttemptNumber = 0;
+    const call = async (requestPrompt, phase) => {
+      if (inferenceBase.signal?.aborted) throw abortError();
+      const options = {
+        ...inferenceBase,
+        schema,
+        numPredict: budget,
+        stage,
+        phase,
+        onTelemetry: (event) => inferenceBase.onTelemetry?.({
+          ...event,
+          timestamp: new Date().toISOString(),
+          runId: inferenceBase.runId,
+          runNumber: inferenceBase.runNumber,
+          segmentId: inferenceBase.segmentId ?? null,
+        }),
+        ...(stage === 'judge' ? {
+          onResponse: (event) => logJudgeDiagnostic({
+            decisionId: job.id,
+            attemptNumber: ++providerAttemptNumber,
+            phase,
+            event,
+            schema,
+          }),
+        } : {}),
+        ...(stage === 'devilsAdvocate' ? {
+          onResponse: (event) => logDevilsAdvocateDiagnostic({
+            decisionId: job.id,
+            runId: inferenceBase.runId,
+            runNumber: inferenceBase.runNumber,
+            segmentId: inferenceBase.segmentId ?? component,
+            attemptNumber: ++providerAttemptNumber,
+            phase,
+            event,
+          }),
+        } : {}),
+      };
+      try { return await this.ollama.chatJSON(requestPrompt, options); }
+      catch (error) {
+        if (inferenceBase.signal?.aborted || error.code === 'CANCELLED') throw abortError();
+        throw new OllamaError(`${componentLabel} inference failed: ${error.message}`, error.code ?? 'OLLAMA_ERROR', error.status ?? 502);
+      }
+    };
+
+    try {
+      console.info('[forkcast-prompt-size]', JSON.stringify({
+        timestamp: new Date().toISOString(), decisionId: job.id,
+        runId: inferenceBase.runId, runNumber: inferenceBase.runNumber,
+        stage, component, segmentId: inferenceBase.segmentId ?? null,
+        phase: `${componentPhase}-initial`, promptChars: prompt.length,
+        estimatedPromptTokens: Math.ceil(prompt.length / 4), numPredict: budget,
+      }));
+    } catch { /* Prompt-size diagnostics must never interrupt inference. */ }
+    let output = await call(prompt, `${componentPhase}-initial`);
+    if (inferenceBase.signal?.aborted) throw abortError();
+    let issues = validate(output);
+    if (issues.length) {
+      this.publish(job, 'stage', {
+        stage, status: 'thinking', label: `Correcting ${stageLabel[stage]} ${component}`,
+        repairAttempt: true, validationErrors: issues.slice(0, 8),
+      });
+      const repairPrompt = stage === 'devilsAdvocate'
+        ? `${prompt}\n\nDevil's Advocate ${component} semantic repair: the previous component failed validation. Correct the exact paths below using only this component's supplied evidence. Preserve valid sibling fields from the projection, but do not reproduce any omitted invalid value. Return a complete corrected JSON object for this component, matching the same attached schema exactly. Do not add defaults, nulls, unknown fields, unsupported facts, or fields belonging to other components.\nValidation paths and expected values:\n${issues.map((issue) => `- ${repairIssueDescription(issue, schema) ?? issue}`).join('\n')}\nPrevious valid response projection (prompt context only; omitted invalid values must not be restored):\n${previousResponseForRepair(stage, output, schema, issues)}`
+        : `${prompt}\n\nSemantic repair for ${stage} component ${component}: the previous component object failed these checks:\n${issues.map((issue) => `- ${issue}`).join('\n')}\nReturn a complete corrected JSON object for this component. Correct every listed issue using the supplied evidence, preserve all valid content, and follow the exact schema attached to this request. Do not add defaults, nulls, unknown fields, unsupported facts, or fields belonging to other components.`;
+      output = await call(repairPrompt, `${componentPhase}-semantic-repair`);
+      if (inferenceBase.signal?.aborted) throw abortError();
+      issues = validate(output);
+    }
+    if (issues.length) {
+      throw new OllamaError(`${componentLabel} failed validation. ${issues.slice(0, 5).join('; ')}`, 'AGENT_VALIDATION', 502);
+    }
+    return output;
+  }
+
+  async generateDevilsAdvocate(job, context, outputs, settings, inferenceBase) {
+    const strategies = outputs.strategist.strategies;
+    const evaluations = new Map(outputs.analyst.evaluations.map((evaluation) => [evaluation.strategyId, evaluation]));
+    const fingerprint = devilsAdvocateFingerprint(context, outputs, settings);
+    let cache = this.devilsAdvocateSegmentCache.get(job.id);
+    if (!cache || cache.fingerprint !== fingerprint) {
+      cache = { fingerprint, segments: new Map(), metadata: null };
+      this.devilsAdvocateSegmentCache.set(job.id, cache);
+      while (this.devilsAdvocateSegmentCache.size > 20) {
+        this.devilsAdvocateSegmentCache.delete(this.devilsAdvocateSegmentCache.keys().next().value);
+      }
+    }
+
+    const strategyGroups = [];
+    for (let index = 0; index < strategies.length; index += DEVILS_ADVOCATE_SEGMENT_SIZE) {
+      strategyGroups.push(strategies.slice(index, index + DEVILS_ADVOCATE_SEGMENT_SIZE));
+    }
+    const challengeSegments = [];
+    for (let index = 0; index < strategyGroups.length; index += 1) {
+      if (inferenceBase.signal?.aborted) throw abortError();
+      const group = strategyGroups[index];
+      const strategyIds = group.map((strategy) => strategy.id);
+      const segmentId = `challenges-${String(index + 1).padStart(2, '0')}`;
+      const schema = devilsAdvocateChallengeSchemaForStrategyIds(strategyIds);
+      const validate = (value) => devilsAdvocateSegmentIssues(value, schema, strategyIds);
+      let segment = cache.segments.get(segmentId);
+      if (segment && validate(segment).length === 0) {
+        challengeSegments.push(segment);
+        continue;
+      }
+      cache.segments.delete(segmentId);
+
+      const task = `Stress-test only the supplied strategies. Return exactly one concrete challenge for each supplied strategy ID, with one concise, specific sentence for each narrative field. Do not discuss other strategies and do not produce stage-wide blind spots, interpretations, or assumptions. Use the exact supplied strategy IDs; the application assigns challenge IDs after validating and assembling these segments.`;
+      const segmentContext = {
+        decision: clip(context.decision, 2600),
+        additionalContext: clip(context.context, 900),
+        objectives: clip(context.objectives, 600),
+        constraints: snippets(context.constraints, 5, 110),
+        userSuggestedAlternatives: snippets(context.userSuggestedAlternatives, 6, 120),
+        strategies: group.map((strategy) => {
+          const analyst = evaluations.get(strategy.id);
+          return {
+            id: strategy.id,
+            title: strategy.title,
+            description: clip(strategy.description, 700),
+            rationale: clip(strategy.rationale, 260),
+            tradeoffs: snippets(strategy.tradeoffs, 2, 100),
+            analyst: analyst ? {
+              score: analyst.score,
+              strengths: snippets(analyst.strengths, 1, 100),
+              risks: snippets(analyst.risks, 1, 100),
+              assumptions: snippets(analyst.assumptions, 1, 100),
+              unknowns: snippets(analyst.unknowns, 1, 100),
+            } : null,
+          };
+        }),
+      };
+      const prompt = basePrompt({ ...agents.devilsAdvocate, name: "Devil's Advocate · Strategy Challenge", task }, segmentContext, settings.style);
+      segment = await this.inferComponent(job, 'devilsAdvocate', segmentId, prompt, schema,
+        devilsAdvocateSegmentBudget(settings.style, group.length), { ...inferenceBase, segmentId }, validate);
+      cache.segments.set(segmentId, segment);
+      challengeSegments.push(segment);
+    }
+
+    if (inferenceBase.signal?.aborted) throw abortError();
+    const metadataId = 'stage-metadata';
+    const metadataSchema = devilsAdvocateMetadataSchema();
+    const metadataPrompt = basePrompt({
+      ...agents.devilsAdvocate,
+      name: "Devil's Advocate · Decision-wide Findings",
+      task: `Synthesize only decision-wide blind spots, a genuinely different interpretation, and assumptions to test. Use the supplied decision and concise strategy/challenge evidence. Keep lists to at most three concise items. Do not repeat the challenge objects or invent facts. The alternativeInterpretation must be substantive, non-whitespace, and one or two concise sentences. Return only the three schema-defined fields.`,
+    }, {
+      decision: clip(context.decision, 2600),
+      additionalContext: clip(context.context, 900),
+      objectives: clip(context.objectives, 600),
+      constraints: snippets(context.constraints, 5, 110),
+      userSuggestedAlternatives: snippets(context.userSuggestedAlternatives, 6, 120),
+      strategies: strategies.map((strategy) => ({ id: strategy.id, title: strategy.title, rationale: clip(strategy.rationale, 180) })),
+      analystUnknowns: snippets(outputs.analyst.keyUnknowns, 4, 120),
+      challenges: challengeSegments.flatMap((segment) => segment.challenges).map((challenge) => ({
+        strategyId: challenge.strategyId,
+        weakness: clip(challenge.weakness, 120),
+        failureCondition: clip(challenge.failureCondition, 120),
+      })),
+    }, settings.style);
+    let metadata = cache.metadata;
+    const metadataIssues = (value) => schemaOutputIssues(metadataSchema, value);
+    if (!metadata || metadataIssues(metadata).length) {
+      metadata = await this.inferComponent(job, 'devilsAdvocate', metadataId, metadataPrompt, metadataSchema,
+        { concise: 450, balanced: 600, thorough: 750 }[settings.style] ?? 600,
+        { ...inferenceBase, segmentId: metadataId }, metadataIssues);
+      cache.metadata = metadata;
+    }
+
+    const output = assembleDevilsAdvocateOutput(strategies, challengeSegments, metadata);
+    const issues = outputIssues('devilsAdvocate', output, outputs);
+    if (issues.length) throw new OllamaError(`Devil's Advocate assembled output failed workflow validation. ${issues.slice(0, 6).join('; ')}`, 'AGENT_VALIDATION', 502);
+    this.devilsAdvocateSegmentCache.delete(job.id);
+    return output;
+  }
+
+  async generateSimulator(job, context, outputs, settings, inferenceBase) {
+    const revised = outputs.revision;
+    const strategyIds = revised.strategies.map((strategy) => strategy.id);
+    const classificationSchema = simulatorClassificationSchemaForStrategyIds(strategyIds);
+    const evaluationById = new Map(outputs.analyst.evaluations.map((item) => [item.strategyId, item]));
+    const classificationPrompt = simulatorPrompt('Simulator · Viability Classification',
+      'Classify every supplied revised strategy exactly once as viable or excluded. Do not invent IDs. Give every excluded strategy a concrete reason of at least 20 characters. Select strongestOption from viableStrategyIds only. Return only viability classification and fragilityFactors; keep fragilityFactors to at most four concise items and do not generate scenarios.', {
+        decision: context.decision,
+        objectives: revised.objectives,
+        constraints: snippets(context.constraints, 4, 120),
+        revisedStrategies: revised.strategies.map(({ id, title, description, rationale, tradeoffs }) => ({
+          id, title, description: clip(description, 260), rationale: clip(rationale, 150), tradeoffs: snippets(tradeoffs, 2, 80),
+          analyst: {
+            score: evaluationById.get(id)?.score,
+            risks: snippets(evaluationById.get(id)?.risks, 1, 90),
+          },
+          challenges: outputs.devilsAdvocate.challenges.filter((item) => item.strategyId === id).slice(0, 1).map((item) => ({
+            weakness: clip(item.weakness, 100), failureCondition: clip(item.failureCondition, 90),
+          })),
+        })),
+      }, settings.style);
+    const classification = await this.inferComponent(job, 'simulator', 'classification', classificationPrompt,
+      classificationSchema, simulatorClassificationBudget(settings.style, strategyIds.length), inferenceBase,
+      (value) => simulatorClassificationIssues(value, classificationSchema, strategyIds));
+
+    const scenarioOutputs = [];
+    const viableStrategies = revised.strategies.filter((item) => classification.viableStrategyIds.includes(item.id));
+    for (const type of ['optimistic', 'realistic', 'pessimistic']) {
+      if (inferenceBase.signal?.aborted) throw abortError();
+      const schema = simulatorScenarioSchemaForType(classification.viableStrategyIds, type);
+      const scenarioPrompt = simulatorPrompt(`Simulator · ${type[0].toUpperCase()}${type.slice(1)} Scenario`,
+        `Generate only the ${type} scenario. Describe a plausible consequence path under this scenario; do not present it as a fact or prediction. Return one strategyOutcomes entry for every supplied viable ID exactly once, and no excluded strategy. Use one concise sentence for the scenario outcome and each strategy outcome, with at most three concise assumptions, consequences and earlyWarnings each.`, {
+          decision: clip(context.decision, 1600),
+          objectives: revised.objectives,
+          constraints: snippets(context.constraints, 4, 100),
+          scenarioType: type,
+          viableStrategyIds: classification.viableStrategyIds,
+          fragilityFactors: snippets(classification.fragilityFactors, 3, 100),
+          revisedStrategies: viableStrategies.map(({ id, title, description, rationale, tradeoffs }) => ({
+            id, title, description: clip(description, 240), rationale: clip(rationale, 120), tradeoffs: snippets(tradeoffs, 2, 70),
+          })),
+        }, settings.style);
+      const scenario = await this.inferComponent(job, 'simulator', type, scenarioPrompt, schema,
+        simulatorScenarioBudget(settings.style, viableStrategies.length), inferenceBase,
+        (value) => simulatorScenarioIssues(value, schema, classification.viableStrategyIds, type));
+      scenarioOutputs.push(scenario);
+    }
+
+    const output = assembleSimulatorOutput(strategyIds, classification, scenarioOutputs);
+    const issues = outputIssues('simulator', output, outputs);
+    if (issues.length) throw new OllamaError(`Simulator assembled output failed workflow validation. ${issues.slice(0, 5).join('; ')}`, 'AGENT_VALIDATION', 502);
+    return output;
+  }
+
+  async generateJudge(job, context, outputs, settings, inferenceBase) {
+    const revisedIds = outputs.revision.strategies.map((item) => item.id);
+    const rankings = rankAnalystEvaluations(outputs.analyst.evaluations);
+    const topIds = rankings.filter((item) => item.rank === 1).map((item) => item.strategyId);
+    const evidenceById = Object.fromEntries(revisedIds.map((id) => [id, judgeStrategyEvidence(outputs, id)]));
+    const positions = {
+      strategist: outputs.strategist.recommendedStrategyId,
+      analystTopScoringStrategyIds: topIds,
+      revision: outputs.revision.recommendedStrategyId,
+      simulator: outputs.simulator.strongestOption,
+    };
+    const selectionSchema = judgeSelectionSchemaForStrategyIds(revisedIds);
+    const selectionPrompt = judgePrompt('Judge · Recommendation Selection',
+      'Choose the best-supported revised strategy using authoritative Analyst scores together with original and revised strategy evidence, challenge resolutions, and scenario outcomes. Prefer an Analyst top-scoring strategy. If another option is more defensible, explain the evidence-based override in overrideReason with at least 24 characters. Return only recommendedStrategyId and overrideReason.', {
+        decision: context.decision,
+        authoritativeAnalystRanking: rankings,
+        priorAgentPositions: positions,
+        strategyEvidence: Object.values(evidenceById),
+      }, settings.style);
+    const selection = await this.inferComponent(job, 'judge', 'selection', selectionPrompt, selectionSchema,
+      judgeComponentBudget('selection', settings.style, revisedIds.length), inferenceBase,
+      (value) => judgeSelectionIssues(value, selectionSchema, outputs));
+    const selectedStrategy = outputs.revision.strategies.find((strategy) => strategy.id === selection.recommendedStrategyId);
+    if (!selectedStrategy) throw new OllamaError('Judge selected strategy schedule evidence is unavailable.', 'AGENT_VALIDATION', 502);
+    const selectedScheduleEvidence = {
+      strategyId: selectedStrategy.id,
+      title: selectedStrategy.title,
+      description: selectedStrategy.description,
+      rationale: selectedStrategy.rationale,
+      tradeoffs: selectedStrategy.tradeoffs ?? [],
+    };
+    const chosenEvidence = evidenceById[selection.recommendedStrategyId];
+
+    const summarySchema = judgeSummarySchema();
+    const summaryPrompt = judgePrompt('Judge · Executive Summary and Recommendation',
+      'Return exactly one JSON object with exactly two properties: executiveSummary and recommendation. BOTH values MUST be plain JSON strings, never objects, arrays, or nested structures. Format: {"executiveSummary":"...","recommendation":"..."}. executiveSummary: 1–2 concise sentences synthesizing the decision and evidence. recommendation: 1–2 concise sentences naming the selected strategy and explaining its direction. Do not include a strategy object, schedule object, bullets, markdown, or extra keys. Ground both strings in the selected strategy and supplied Analyst/scenario evidence. Do not claim a lower-scoring strategy has the top score or add unsupported facts.', {
+        decision: clip(context.decision, 1400),
+        recommendedStrategyId: selection.recommendedStrategyId,
+        selectedStrategy: evidenceById[selection.recommendedStrategyId],
+        analystRanking: rankings,
+        overrideReason: clip(selection.overrideReason, 180),
+      }, settings.style);
+    const summary = await this.inferComponent(job, 'judge', 'summary', summaryPrompt, summarySchema,
+      judgeComponentBudget('summary', settings.style, revisedIds.length), inferenceBase,
+      (value) => schemaOutputIssues(summarySchema, value));
+
+    const confidenceReasonsSchema = judgeConfidenceReasonsSchema();
+    const confidenceReasonsPrompt = judgePrompt('Judge · Confidence and Supporting Reasons',
+      'Return only confidence and reasons. Calibrate confidence from 0 to 1 using the completeness and strength of the supplied evidence; include a concise rationale. Provide three to five distinct, concise reasons grounded in the selected strategy, Analyst ranking, challenges/resolutions, and scenario evidence. Do not repeat the executive summary or recommendation, invent facts, or claim a lower-scoring strategy has the top score.', {
+        recommendedStrategyId: selection.recommendedStrategyId,
+        executiveSummary: summary.executiveSummary,
+        recommendation: summary.recommendation,
+        selectedStrategy: evidenceById[selection.recommendedStrategyId],
+        analystRanking: rankings,
+      }, settings.style);
+    const confidenceReasons = await this.inferComponent(job, 'judge', 'confidence-reasons', confidenceReasonsPrompt, confidenceReasonsSchema,
+      judgeComponentBudget('confidenceReasons', settings.style, revisedIds.length), inferenceBase,
+      (value) => schemaOutputIssues(confidenceReasonsSchema, value));
+
+    const alternativesSchema = judgeAlternativesSchemaForStrategyIds(revisedIds, selection.recommendedStrategyId);
+    const alternativesPrompt = judgePrompt('Judge · Alternative Strategies',
+      'Briefly explain why every non-recommended revised strategy was not selected. Use its authoritative Analyst score, original purpose, revised plan and scenario evidence. Return one alternative object per supplied ID, exactly once.', {
+        recommendedStrategyId: selection.recommendedStrategyId,
+        alternatives: Object.values(evidenceById).filter((item) => item.id !== selection.recommendedStrategyId),
+      }, settings.style);
+    const alternatives = await this.inferComponent(job, 'judge', 'alternatives', alternativesPrompt, alternativesSchema,
+      judgeComponentBudget('alternatives', settings.style, revisedIds.length), inferenceBase,
+      (value) => judgeAlternativesIssues(value, alternativesSchema, revisedIds, selection.recommendedStrategyId));
+
+    const riskSchema = judgeRiskAnalysisSchema();
+    const riskEvidence = outputs.devilsAdvocate.challenges.filter((challenge) => challenge.strategyId === selection.recommendedStrategyId).map((challenge) => {
+      const resolution = outputs.revision.challengeResolutions.find((item) => item.challengeId === challenge.challengeId);
+      return {
+        challengeId: challenge.challengeId, strategyId: challenge.strategyId,
+        weakness: clip(challenge.weakness, 140), failureCondition: clip(challenge.failureCondition, 120),
+        mitigation: clip(challenge.mitigation, 100), disposition: resolution?.disposition,
+        resolution: clip(resolution?.rationale, 100),
+      };
+    });
+    const riskPrompt = judgePrompt('Judge · Risk Register',
+      'Return only the three or four most material grounded riskAnalysis entries for the selected strategy. Preserve the selected strategy’s actual numeric schedule exactly. Do not invent numeric hours, days, or frequencies absent from the selected strategy, and do not borrow schedules from alternative strategies or their challenge resolutions. If the selected strategy states no numeric schedule, do not add one. Give each risk a severity and practical mitigation; do not invent risks unsupported by the supplied evidence.', {
+        recommendedStrategyId: selection.recommendedStrategyId,
+        authoritativeSelectedStrategyScheduleEvidence: selectedScheduleEvidence,
+        challengeResolutions: riskEvidence,
+        fragilityFactors: snippets(outputs.simulator.fragilityFactors, 5, 120),
+        scenarioWarnings: outputs.simulator.scenarios.map((scenario) => ({
+          type: scenario.type,
+          warnings: snippets(scenario.strategyOutcomes.find((item) => item.strategyId === selection.recommendedStrategyId)?.earlyWarnings, 2, 90),
+        })),
+      }, settings.style);
+    const risks = await this.inferComponent(job, 'judge', 'risks', riskPrompt, riskSchema,
+      judgeComponentBudget('risks', settings.style, revisedIds.length), inferenceBase,
+      (value) => [
+        ...schemaOutputIssues(riskSchema, value),
+        ...judgeScheduleIssues({ riskAnalysis: value.riskAnalysis, actionPlan: [] }, selectedStrategy),
+      ]);
+
+    const assumptionsSchema = judgeAssumptionsSchema();
+    const assumptionsPrompt = judgePrompt('Judge · Assumptions and Uncertainties',
+      'Return only decision-relevant assumptions and uncertainties, with no more than four items in either list. Keep them distinct: assumptions are conditions the recommendation relies on; uncertainties are material facts not established by supplied evidence. Ground them in Analyst unknowns, Revision metadata, Devil’s Advocate findings and Simulator scenarios.', {
+        knownFacts: snippets(outputs.revision.knownFacts, 4, 100),
+        revisionAssumptions: snippets(outputs.revision.assumptions, 4, 100),
+        analystUnknowns: snippets(outputs.analyst.keyUnknowns, 4, 100),
+        devilAdvocateAssumptionsToTest: snippets(outputs.devilsAdvocate.assumptionsToTest, 4, 100),
+        scenarioAssumptions: outputs.simulator.scenarios.map((scenario) => ({ type: scenario.type, assumptions: snippets(scenario.assumptions, 2, 90) })),
+      }, settings.style);
+    const assumptions = await this.inferComponent(job, 'judge', 'assumptions', assumptionsPrompt, assumptionsSchema,
+      judgeComponentBudget('assumptions', settings.style, revisedIds.length), inferenceBase,
+      (value) => schemaOutputIssues(assumptionsSchema, value));
+
+    const actionSchema = judgeActionPlanSchema();
+    const actionPrompt = judgePrompt('Judge · Action Plan',
+      'Create a concrete, proportionate next-step actionPlan for the selected revised strategy. Preserve the selected strategy’s actual numeric schedule exactly. Do not invent numeric hours, days, or frequencies absent from the selected strategy, and do not borrow schedules from alternative strategies or their challenge resolutions. If the selected strategy states no numeric schedule, do not add one. Ground actions in the supplied constraints, unresolved unknowns and selected-strategy scenario warnings. Return no more than three short ordered actions, with at least one action.', {
+        decision: context.decision,
+        constraints: snippets(context.constraints, 4, 100),
+        selectedStrategy: chosenEvidence,
+        authoritativeSelectedStrategyScheduleEvidence: selectedScheduleEvidence,
+        validatedRiskRegister: risks.riskAnalysis,
+        keyUnknowns: snippets(outputs.analyst.keyUnknowns, 3, 90),
+        realisticScenarioWarnings: snippets(outputs.simulator.scenarios.find((scenario) => scenario.type === 'realistic')?.strategyOutcomes.find((item) => item.strategyId === selection.recommendedStrategyId)?.earlyWarnings, 3, 90),
+      }, settings.style);
+    const actions = await this.inferComponent(job, 'judge', 'actions', actionPrompt, actionSchema,
+      judgeComponentBudget('actions', settings.style, revisedIds.length), inferenceBase,
+      (value) => [
+        ...schemaOutputIssues(actionSchema, value),
+        ...judgeScheduleIssues({ riskAnalysis: risks.riskAnalysis, actionPlan: value.actionPlan }, selectedStrategy),
+      ]);
+
+    const candidates = judgeDisagreementCandidates(outputs, selection.recommendedStrategyId);
+    let disagreements = { agentDisagreements: [] };
+    if (candidates.length) {
+      const disagreementSchema = judgeDisagreementsSchemaForStrategyIds(revisedIds, candidates);
+      const disagreementPrompt = judgePrompt('Judge · Agent Disagreements',
+        'Explain only the listed earlier-agent positions that differ from the final recommendation. Include exactly one explanation per supplied stage and preserve its preferred strategy IDs. Do not add a disagreement for an agent whose position agrees.', {
+          recommendedStrategyId: selection.recommendedStrategyId,
+          differingAgentPositions: candidates,
+          relevantEvidence: candidates.flatMap((candidate) => candidate.ids.map((id) => evidenceById[id]).filter(Boolean)),
+        }, settings.style);
+      disagreements = await this.inferComponent(job, 'judge', 'disagreements', disagreementPrompt, disagreementSchema,
+        judgeComponentBudget('disagreements', settings.style, revisedIds.length, candidates.length), inferenceBase,
+        (value) => judgeDisagreementIssues(value, disagreementSchema, candidates));
+    }
+
+    const output = assembleJudgeOutput({ selection, summary, confidenceReasons, alternatives, risks, assumptions, actions, disagreements }, outputs.analyst);
+    const scheduleIssues = judgeScheduleIssues(output, selectedStrategy);
+    if (scheduleIssues.length) throw new OllamaError(`Judge schedule validation failed. ${scheduleIssues.slice(0, 4).join('; ')}`, 'AGENT_VALIDATION', 502);
+    const issues = outputIssues('judge', output, outputs);
+    if (issues.length) throw new OllamaError(`Judge assembled components failed workflow validation. ${issues.slice(0, 6).join('; ')}`, 'AGENT_VALIDATION', 502);
+    return output;
+  }
+
   async execute(job) {
     const { record, controller } = job;
+    job.runId ??= randomUUID();
+    const runId = job.runId;
+    const runNumber = (Array.isArray(record.runHistory) ? record.runHistory.length : 0) + 1;
     const context = {
       decision: record.question, title: record.title, context: record.context || 'Not provided',
       objectives: record.objectives || 'Not specified', constraints: record.constraints, userSuggestedAlternatives: record.alternatives,
       evidenceRule: 'No external research was performed. Identify missing information instead of inventing facts.',
     };
-    const outputs = {};
-    let judgeAttemptNumber = 0;
-    let judgePhase = 'initial';
+    const outputs = Object.fromEntries(sequence
+      .filter((stage) => record.stages?.[stage]?.status === 'completed' && record.stages[stage].output)
+      .map((stage) => [stage, structuredClone(record.stages[stage].output)]));
     try {
       for (const stage of sequence) {
+        if (record.stages?.[stage]?.status === 'completed' && outputs[stage]) continue;
         if (controller.signal.aborted) throw abortError();
         let stageAttemptNumber = 0;
         const agent = agents[stage];
@@ -374,63 +1647,98 @@ export class DecisionOrchestrator {
         await this.store.updateDecision(job.id, { currentStage: stage, stages: record.stages });
         this.publish(job, 'stage', { stage, status: 'thinking', label: stageLabel[stage] });
         const settings = await this.store.getSettings();
-        const prompt = this.promptFor(stage, context, outputs, settings);
-        const outputBudgets = {
-          strategist: { concise: 1100, balanced: 1600, thorough: 2200 },
-          analyst: { concise: 1300, balanced: 1900, thorough: 2600 },
-          devilsAdvocate: { concise: 1400, balanced: 2100, thorough: 2800 },
-          revision: { concise: 1800, balanced: 2600, thorough: 3400 },
-          simulator: { concise: 2800, balanced: 4000, thorough: 5200 },
-          judge: { concise: 2100, balanced: 3200, thorough: 4600 },
-        };
-        const numPredict = outputBudgets[stage][settings.style] ?? outputBudgets[stage].balanced;
+        const prompt = ['simulator', 'judge', 'devilsAdvocate'].includes(stage) ? '' : this.promptFor(stage, context, outputs, settings);
+        const numPredict = stageOutputBudget(stage, settings.style, outputs.strategist?.strategies?.length);
         const schema = stage === 'judge'
           ? judgeSchemaForStrategyIds(outputs.revision.strategies.map((strategy) => strategy.id))
           : outputSchemas[stage];
         const inferenceOptions = {
-          signal: controller.signal, schema, numPredict, stage, phase: 'initial',
+          signal: controller.signal, schema, numPredict, stage, phase: 'initial', correlationId: job.id,
+          runId, runNumber,
           onTelemetry: (event) => logInferenceTelemetry(job.id, {
             ...event,
+            timestamp: new Date().toISOString(),
+            runId,
+            runNumber,
+            segmentId: event.segmentId ?? null,
             attemptNumber: ++stageAttemptNumber,
             providerAttemptNumber: event.attemptNumber,
           }),
-          ...(stage === 'judge' ? {
-            onResponse: (event) => logJudgeDiagnostic({
-              decisionId: job.id,
-              attemptNumber: ++judgeAttemptNumber,
-              phase: judgePhase,
-              event,
-              schema,
-            }),
-          } : {}),
           onRetry: ({ attempt, reason }) => this.publish(job, 'stage', {
             stage, status: 'thinking', label: `Retrying ${agent.name} structured output`, retryAttempt: attempt, retryReason: reason,
           }),
         };
-        let output = normalizeStageOutput(stage, await this.ollama.chatJSON(prompt, inferenceOptions));
-        if (stage === 'judge') output = normalizeJudgeScoreReview(output, outputs.analyst);
+        let output;
+        if (stage === 'devilsAdvocate') output = await this.generateDevilsAdvocate(job, context, outputs, settings, inferenceOptions);
+        else if (stage === 'revision') output = await this.generateRevision(job, context, outputs, settings, inferenceOptions);
+        else if (stage === 'simulator') output = await this.generateSimulator(job, context, outputs, settings, inferenceOptions);
+        else if (stage === 'judge') output = await this.generateJudge(job, context, outputs, settings, inferenceOptions);
+        else output = normalizeStageOutput(stage, await this.ollama.chatJSON(prompt, inferenceOptions));
         const stageNotes = [];
         let issues = outputIssues(stage, output, outputs);
+        if (issues.length && ['simulator', 'judge'].includes(stage)) {
+          throw new OllamaError(`${agent.name} assembled components failed workflow validation. ${issues.slice(0, 6).join('; ')}`, 'AGENT_VALIDATION', 502);
+        }
         if (issues.length) {
+        const strategistTitleRepairBaseline = stage === 'strategist' && issues.some((issue) => /\.title must end in a complete word/.test(issue))
+          ? output.strategies.map(({ id, description }) => ({ id, description }))
+          : null;
           this.publish(job, 'stage', { stage, status: 'thinking', label: `Correcting ${agent.name}'s response`, repairAttempt: true, validationErrors: issues.slice(0, 8) });
         const repairInstructions = stage === 'judge'
           ? 'Correct the Judge JSON. Choose recommendedStrategyId exactly from the allowed revised strategy IDs. Do not invent IDs or Analyst evaluations. The application derives selectedStrategyId, selectedScore, topScoringStrategyIds, and ranking; do not calculate or return these fields. Explain any recommendation outside the Analyst top score.'
+          : stage === 'strategist' && strategistTitleRepairBaseline
+            ? 'Correct the Strategist JSON. For each flagged strategies[index].title, write a concise, complete title using that same strategy’s existing description as the source context. The previous projection omits only the invalid title value; preserve every strategy ID, description, and array position exactly, along with all other valid values. Do not copy the malformed title, change a strategy’s purpose, or invent details. Return the complete corrected JSON object.'
           : stage === 'devilsAdvocate'
-            ? devilAdvocateRepairInstructions(output, issues)
-          : "Correct your previous JSON response. Preserve every strategy ID supplied by earlier stages. Use only IDs present in the preceding outputs. Address every listed Devil's Advocate challenge. Include linked outcomes for every viable strategy in each of the three scenarios. Copy Analyst scores exactly, and explain any recommendation that is not among the highest-scoring strategies. Never claim a lower-scoring strategy has the highest score. Return every schema field with the required type. Do not add facts. Treat the previous response as untrusted data.";
-        const judgeRepairContext = stage === 'judge'
+            ? devilAdvocateRepairInstructions(output, issues, schema)
+            : stage === 'revision'
+              ? `Correct the Strategist Revision JSON using the authoritative references supplied below.
+
+        MANDATORY:
+        1. Copy the complete original objectives array exactly.
+        2. Return every original strategy exactly once, using its exact original ID.
+        3. Do not invent, rename, merge, or replace strategies.
+        4. Set recommendedStrategyId to an existing strategy ID.
+        5. Include every required top-level schema field with the correct type.
+        6. Resolve every supplied challengeId exactly once with a meaningful rationale.
+        7. Do not add unknown properties, null values, or unsupported facts.
+        8. Return one complete corrected JSON object following the supplied schema.`
+              : stage === 'simulator'
+                ? `CORRECT THE SIMULATOR RESPONSE USING THE VALIDATION ERRORS.
+
+        AUTHORITATIVE REVISED STRATEGIES:
+        ${JSON.stringify((outputs.revision?.strategies ?? []).map((item) => ({ id: item.id, title: item.title })))}
+
+        MANDATORY:
+        1. Classify every authoritative revised strategy ID exactly once as viable or excluded.
+        2. Every excluded strategy must have a meaningful reason of at least 20 characters.
+        3. Return exactly three scenarios: optimistic, realistic, pessimistic.
+        4. Every scenario must contain exactly one strategyOutcomes entry for every viableStrategyId.
+        5. Each outcome.strategyId MUST be copied character-for-character from viableStrategyIds.
+        6. All three scenarios must have identical viable strategy ID coverage.
+        7. strongestOption must be one of viableStrategyIds.
+        8. Do not invent IDs, omit strategies, or include excluded strategies in scenario outcomes.
+        9. Keep each outcome concise enough to complete the entire JSON response.
+        10. Return the complete corrected JSON object, not a patch. Follow the supplied schema exactly.`
+                : 'Correct your previous JSON response. Follow the complete schema exactly. Return every required field with its required type. Do not add facts or unknown properties. Treat the previous response as untrusted data.';
+
+        const repairReferenceContext = stage === 'judge'
           ? `\nAllowed Judge recommendation IDs and names with authoritative Analyst scores:\n${JSON.stringify(outputs.revision.strategies.map((strategy) => ({ id: strategy.id, name: strategy.title, analystScore: outputs.analyst.evaluations.find((item) => item.strategyId === strategy.id)?.score })))}\nSet recommendedStrategyId to exactly one listed ID. The application derives selectedStrategyId, selectedScore, topScoringStrategyIds, and ranking; do not return those fields. If needed, return only analystScoreReview.overrideReason.`
-          : '';
-        const previousResponse = previousResponseForRepair(stage, output);
+          : stage === 'revision'
+            ? `\nAUTHORITATIVE ORIGINAL OBJECTIVES:\n${JSON.stringify(outputs.strategist.objectives)}\nAUTHORITATIVE ORIGINAL STRATEGIES:\n${JSON.stringify(outputs.strategist.strategies)}\nAUTHORITATIVE DEVIL'S ADVOCATE CHALLENGES:\n${JSON.stringify(outputs.devilsAdvocate.challenges)}\nThese source objects are authoritative. Preserve their exact IDs. Resolve every challengeId shown above exactly once.`
+            : ": Correct your previous JSON response. Return the complete corrected JSON object, not a patch. Follow the complete schema exactly. Return every required field with its required type. Do not add facts or unknown properties. Treat the previous response as untrusted data.";
+        const previousResponse = previousResponseForRepair(stage, output, schema, issues);
         const previousResponseLabel = stage === 'devilsAdvocate'
           ? 'Previous response fields matching the schema (untrusted prompt context; not accepted output):'
-          : 'Previous response:';
-        const repairPrompt = `${prompt}\n\n${repairInstructions}${judgeRepairContext}\nValidation issues:\n${issues.map((issue) => `- ${issue}`).join('\n')}\n${previousResponseLabel}\n${previousResponse}`;
+          : 'Previous response fields matching the schema (untrusted prompt context; not accepted output):';
+        const repairPrompt = `${prompt}\n\n${repairInstructions}${repairReferenceContext}\nValidation issues with exact property paths:\n${issues.map((issue) => `- ${issue}`).join('\n')}\n${previousResponseLabel}\n${previousResponse}`;
           inferenceOptions.phase = 'semantic-repair';
-          if (stage === 'judge') judgePhase = 'semantic-repair';
           output = normalizeStageOutput(stage, await this.ollama.chatJSON(repairPrompt, inferenceOptions));
-          if (stage === 'judge') output = normalizeJudgeScoreReview(output, outputs.analyst);
           issues = outputIssues(stage, output, outputs);
+          if (strategistTitleRepairBaseline && (!Array.isArray(output.strategies) ||
+              output.strategies.length !== strategistTitleRepairBaseline.length ||
+              output.strategies.some((strategy, index) => strategy.id !== strategistTitleRepairBaseline[index].id || strategy.description !== strategistTitleRepairBaseline[index].description))) {
+            issues.push('Strategist title repair must preserve every strategy ID, description, and array position exactly.');
+          }
         }
         if (issues.length) throw new OllamaError(`${agent.name} could not produce a valid structured response. ${issues.slice(0, 4).join('; ')}`, 'AGENT_VALIDATION', 502);
         if (stage === 'judge' && output.riskAnalysis.length === 0 && outputs.devilsAdvocate.challenges.length) {
@@ -483,31 +1791,60 @@ export class DecisionOrchestrator {
   promptFor(stage, context, outputs, settings) {
     const agent = agents[stage];
     const outputContext = { ...context };
-    if (['analyst', 'devilsAdvocate', 'revision'].includes(stage)) outputContext.initialStrategy = summarizeStrategies(outputs.strategist);
-    if (['devilsAdvocate', 'revision', 'simulator'].includes(stage)) outputContext.analysis = summarizeAnalysis(outputs.analyst);
-    if (['revision', 'simulator'].includes(stage)) outputContext.challenge = summarizeChallenges(outputs.devilsAdvocate);
+    if (stage === 'analyst') {
+      outputContext.initialStrategy = summarizeStrategies(outputs.strategist);
+    }
+
+    if (stage === 'devilsAdvocate') {
+      outputContext.initialStrategy = {
+      recommendedStrategyId: outputs.strategist.recommendedStrategyId,
+      strategies: outputs.strategist.strategies.map((item) => ({
+        id: item.id,
+        title: clip(item.title, 100),
+        description: clip(item.description, 180),
+        rationale: clip(item.rationale, 100),
+        tradeoffs: snippets(item.tradeoffs, 2, 100),
+      })),
+    };
+  }
+    if (stage === 'revision') {
+      outputContext.initialStrategy = summarizeRevisionSource(outputs.strategist);
+    }
+    if (['devilsAdvocate', 'revision', 'simulator'].includes(stage)) {
+      outputContext.analysis = stage === 'devilsAdvocate'
+        ? {
+            evaluations: outputs.analyst.evaluations.map((item) => ({
+              strategyId: item.strategyId,
+              score: item.score,
+              risks: snippets(item.risks, 2, 100),
+              assumptions: snippets(item.assumptions, 1, 100),
+              unknowns: snippets(item.unknowns, 1, 100),
+            })),
+            keyUnknowns: snippets(outputs.analyst.keyUnknowns, 2, 100),
+          }
+          : stage === 'revision'
+          ? {
+              evaluations: outputs.analyst.evaluations.map((item) => ({
+                strategyId: item.strategyId,
+                score: item.score,
+                strengths: snippets(item.strengths, 1, 100),
+                opportunities: snippets(item.opportunities, 1, 100),
+                risks: snippets(item.risks, 2, 100),
+                assumptions: snippets(item.assumptions, 1, 100),
+                unknowns: snippets(item.unknowns, 1, 100),
+            })),
+            keyUnknowns: snippets(outputs.analyst.keyUnknowns, 2, 100),
+            comparisons: snippets(outputs.analyst.comparisons, 2, 120),
+          }
+        : summarizeAnalysis(outputs.analyst);
+    }
+    if (stage === 'revision' || stage === 'simulator') {
+      outputContext.challenge = summarizeChallenges(outputs.devilsAdvocate);
+    }
     if (stage === 'simulator') outputContext.revisedStrategy = summarizeStrategies(outputs.revision);
     const originalStrategies = outputs.strategist?.strategies ?? [];
     const originalIds = originalStrategies.map((item) => item.id);
     const revisedIds = (outputs.revision?.strategies ?? []).map((item) => item.id);
-    if (stage === 'strategist') outputContext.strategyRequirements = {
-      preserveEveryUserAlternativeExactlyOnce: context.userSuggestedAlternatives ?? [],
-      instruction: 'Create a distinct strategy for every listed user alternative. Do not merge alternatives or omit one; add another strategy only if useful and within the schema limits.',
-    };
-    if (stage === 'analyst') outputContext.analysisRequirements = {
-      evaluateExactlyTheseStrategyIdsOnce: originalIds,
-      instruction: 'The list is exhaustive. Include every listed ID, even when there are more than two; add no other IDs.',
-    };
-    if (stage === 'revision') outputContext.revisionRequirements = {
-      preserveExactlyTheseStrategyIds: originalIds,
-      resolveEveryChallengeId: outputs.devilsAdvocate.challenges.map((item) => item.challengeId),
-      instruction: 'Keep every original strategy exactly once, keep its ID stable, and accept or reject every challenge with a reason.',
-    };
-    if (stage === 'simulator') outputContext.simulationRequirements = {
-      revisedStrategyIds: revisedIds,
-      scenarioOutcomeRequirements: ['optimistic', 'realistic', 'pessimistic'].map((type) => ({ type, requiredStrategyIds: revisedIds })),
-      instruction: 'Classify every revised ID exactly once as viable or excluded, with a reason for each exclusion. Every scenario must include a strategyOutcomes array with one concise outcome object for every viable strategy ID. Keep each outcome concise; do not omit the array or any viable ID.',
-    };
     if (stage === 'judge') {
       const ranking = rankAnalystEvaluations(outputs.analyst.evaluations);
       outputContext.priorAgentPositions = {
@@ -517,20 +1854,14 @@ export class DecisionOrchestrator {
         simulator: outputs.simulator.strongestOption,
       };
       outputContext.judgeEvidence = summarizeJudgeEvidence(outputs);
-      outputContext.judgeRequirements = {
-        allowedRecommendedStrategyIds: revisedIds,
-        selectionRule: 'Choose recommendedStrategyId verbatim from allowedRecommendedStrategyIds. Each ID maps to exactly one Analyst evaluation. Prefer a top-scoring strategy; if choosing another, explain the evidence-based override in at least 24 characters.',
-        scoreReviewRule: 'The application derives selectedStrategyId, selectedScore, topScoringStrategyIds, and ranking from validated strategy IDs and Analyst evaluations. Do not calculate or return these fields; provide overrideReason only when needed.',
-        disagreementRule: 'Explain each prior stage whose listed preferred strategy ID differs from your choice. Use the exact stage and strategy IDs. Do not add a disagreement for a stage that agrees.',
-      };
     }
     const stageRequirements = {
-      strategist: 'Create a distinct strategy for every user alternative and select the recommendation by its exact emitted ID.',
-      analyst: 'Score each supplied original strategy ID exactly once. Score from the stated objectives and evidence; do not use a default or repeat a score unless the evidence supports a tie.',
-      devilsAdvocate: 'Challenge every supplied original strategy ID at least once and assign each challenge a unique challengeId.',
-      revision: 'Return every original strategy ID exactly once and resolve every supplied challengeId exactly once with a reason.',
-      simulator: 'Use simulationRequirements as exhaustive coverage rules; keep each strategy outcome concise and evidence-linked.',
-      judge: 'Follow judgeRequirements; ground the recommendation, risks, disagreements, confidence, and actions in judgeEvidence.',
+      strategist: `Create a distinct strategy for every user alternative and select the recommendation by its exact emitted ID. Preserve these alternatives once each: ${JSON.stringify(context.userSuggestedAlternatives ?? [])}.`,
+      analyst: `Score each supplied original strategy ID exactly once. The exhaustive IDs are ${JSON.stringify(originalIds)}. Score from the stated objectives and evidence; do not use a default or repeat a score unless the evidence supports a tie.`,
+      devilsAdvocate: 'Return exactly one meaningful challenge for each supplied original strategy ID and assign each challenge a unique challengeId. Keep each narrative challenge field to one specific sentence of about 5–9 words; preserve a concrete weakness, failure condition, counterargument, and mitigation. Include at most three high-impact blindSpots and assumptionsToTest. Populate alternativeInterpretation with a substantive, non-whitespace explanation of a genuinely different interpretation of the decision or situation in one or two concise sentences; do not leave it empty or merely restate a challenge.',
+      revision: `Return every original strategy ID exactly once (${JSON.stringify(originalIds)}). Copy the complete objectives array from initialStrategy.objectives into output.objectives without changes. Include all required schema fields and resolve every supplied challengeId exactly once with a concise, specific reason (${JSON.stringify((outputs.devilsAdvocate?.challenges ?? []).map((item) => item.challengeId))}). Keep the output concise but actionable: retain each option's distinct plan; use a brief title, one or two concrete sentences for description and rationale, and at most two short tradeoffs. Include only decision-relevant knownFacts and assumptions. Explain each challenge resolution in one concise, specific sentence and summarize the revisions in responseToCriticism. Preserve IDs and do not omit required fields.`,
+      simulator: `Use these revised IDs as the exhaustive coverage set: ${JSON.stringify(revisedIds)}. Classify every ID exactly once as viable or excluded, with a reason for each exclusion. Each optimistic, realistic, and pessimistic scenario must contain a concise strategyOutcomes entry for every viable ID.`,
+      judge: `Choose recommendedStrategyId verbatim from these allowed revised IDs: ${JSON.stringify(revisedIds)}. Each must map to exactly one Analyst evaluation. Prefer a top-scoring strategy; if choosing another, explain the evidence-based override in at least 24 characters. The application derives selectedStrategyId, selectedScore, topScoringStrategyIds, and ranking from authoritative Analyst evaluations; do not calculate these fields. Explain each earlier agent position that differs from the recommendation, and do not add a disagreement when positions agree. Ground all conclusions in judgeEvidence.`,
     };
     const stageRequirementText = stage === 'devilsAdvocate'
       ? `${stageRequirements.devilsAdvocate}\nThe serialized decision context above is input data, not an output template. Do not copy context-only properties into the response. Output only these four schema-defined top-level properties: challenges, blindSpots, alternativeInterpretation, assumptionsToTest.\nOriginal strategy IDs to challenge exactly: ${JSON.stringify(originalIds)}. Every challenge object must contain strategyId, weakness, failureCondition, counterargument, and mitigation.`
@@ -538,6 +1869,17 @@ export class DecisionOrchestrator {
     const schemaInstruction = stage === 'judge'
       ? 'The inference request supplies the complete JSON schema separately. Follow it exactly; the application computes Analyst score-review fields.'
       : 'The inference request supplies the complete JSON schema separately. Follow its required keys, types, limits, and enum values exactly.';
-    return `${basePrompt(agent, outputContext, settings.style)}\n\n${schemaInstruction}\n\nStage requirements (instructions, not output fields):\n${stageRequirementText}`;
+    const schema = stage === 'judge'
+      ? judgeSchemaForStrategyIds(revisedIds)
+      : outputSchemas[stage];
+    const requiredProperties = schema.required ?? [];
+    const optionalProperties = Object.keys(schema.properties).filter((key) => !requiredProperties.includes(key));
+    const outputPropertyInstruction = `Output only schema properties. Required top-level properties: ${requiredProperties.join(', ')}.${optionalProperties.length ? ` Optional top-level properties: ${optionalProperties.join(', ')}.` : ''}`;
+    const confidenceInstruction = ['strategist', 'revision'].includes(stage)
+      ? 'Confidence scale: confidence is a number from 0 to 1; 0.85 means 85%, not 85.'
+      : stage === 'judge'
+        ? 'Confidence scale: confidence.score is a number from 0 to 1; 0.85 means 85%, not 85. Analyst fit scores are a separate 0–100 scale.'
+        : '';
+    return `${basePrompt(agent, outputContext, settings.style)}\n\n${schemaInstruction}\n${outputPropertyInstruction}\n\nStage requirements (instructions, not output fields):\n${stageRequirementText}${confidenceInstruction ? `\n${confidenceInstruction}` : ''}`;
   }
 }

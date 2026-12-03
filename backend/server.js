@@ -49,6 +49,41 @@ export function createApp({ store, ollama, orchestrator } = {}) {
       res.status(202).json({ id: record.id, status: record.status, title: record.title });
     } catch (error) { next(error); }
   });
+  app.post('/api/decisions/:id/rerun', async (req, res, next) => {
+    const validation = validateDecisionInput(req.body);
+    if (!validation.ok) return res.status(400).json({ error: validation.errors.join(' ') });
+
+    try {
+      const record = await localOrchestrator.rerun(req.params.id, {
+        ...req.body,
+        constraints: req.body.constraints ?? [],
+        alternatives: req.body.alternatives ?? [],
+      });
+
+      if (!record) return res.status(404).json({ error: 'Decision not found.' });
+
+      res.status(202).json({
+        id: record.id,
+        status: record.status,
+        title: record.title,
+      });
+    } catch (error) {
+      if (error.statusCode === 409) {
+        return res.status(409).json({ error: error.message });
+      }
+      next(error);
+    }
+  });
+  app.post('/api/decisions/:id/retry', async (req, res, next) => {
+    try {
+      const record = await localOrchestrator.retryFailedStage(req.params.id);
+      if (!record) return res.status(404).json({ error: 'Decision not found.' });
+      res.status(202).json({ id: record.id, status: record.status, title: record.title, currentStage: record.currentStage });
+    } catch (error) {
+      if (error.statusCode === 409) return res.status(409).json({ error: error.message });
+      next(error);
+    }
+  });
   app.get('/api/decisions', async (req, res, next) => {
     try {
       const query = typeof req.query.q === 'string' ? req.query.q.slice(0, 200) : '';

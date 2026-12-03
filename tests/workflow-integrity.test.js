@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agentOutputIssues, judgeRecommendationIssues, workflowOutputIssues } from '../backend/validation.js';
+import { agentOutputIssues, judgeRecommendationIssues, judgeScheduleIssues, workflowOutputIssues } from '../backend/validation.js';
 
 const strategies = [
   { id: 'option-a', title: 'Alpha', description: 'First path.', rationale: 'Fits goals.', tradeoffs: [] },
@@ -14,6 +14,7 @@ const challenges = { challenges: [
   { challengeId: 'challenge-02', strategyId: 'option-b' },
 ] };
 const revision = {
+  objectives: ['Protect savings', 'Maintain optionality'],
   strategies, recommendedStrategyId: 'option-a',
   challengeResolutions: [
     { challengeId: 'challenge-01', disposition: 'accepted', rationale: 'Add a checkpoint and a cost limit.' },
@@ -26,7 +27,7 @@ const simulation = {
     type, strategyOutcomes: strategies.map(({ id }) => ({ strategyId: id })),
   })),
 };
-const strategist = { strategies, recommendedStrategyId: 'option-a' };
+const strategist = { objectives: [...revision.objectives], strategies, recommendedStrategyId: 'option-a' };
 const judge = {
   recommendedStrategyId: 'option-a', alternatives: [{ strategyId: 'option-b', whyNot: 'Less fit.' }],
   executiveSummary: 'Alpha offers the best fit.', recommendation: 'Choose Alpha.', reasons: [],
@@ -57,6 +58,17 @@ test('revision rejects removed original strategies, unresolved challenges and we
   assert.ok(issues.some((issue) => /complete original strategy set/.test(issue)));
   assert.ok(issues.some((issue) => /did not address challenges/.test(issue)));
   assert.ok(issues.some((issue) => /meaningful reason/.test(issue)));
+});
+
+test('live revision integrity requires an exact copy of the original objectives array', () => {
+  const sourceObjectives = ['Protect income', 'Test demand'];
+  const revisedObjectives = ['Test demand', 'Protect income'];
+  assert.ok(workflowOutputIssues('revision', { ...revision, objectives: revisedObjectives }, {
+    strategist: { ...strategist, objectives: sourceObjectives }, devilsAdvocate: challenges,
+  }).some((issue) => /copy the complete original objectives array without changes/.test(issue)));
+  assert.deepEqual(workflowOutputIssues('revision', { ...revision, objectives: sourceObjectives }, {
+    strategist: { ...strategist, objectives: sourceObjectives }, devilsAdvocate: challenges,
+  }), []);
 });
 
 test('invalid strategy references and incomplete Analyst coverage return actionable errors', () => {
@@ -166,4 +178,63 @@ test('Judge recommendation IDs must map to one Analyst evaluation and a unique r
     analyst: { evaluations: [...analyst.evaluations, analyst.evaluations[0]] },
   });
   assert.ok(duplicateEvaluationId.some((issue) => /Analyst evaluations must use each strategy ID exactly once/.test(issue)));
+});
+
+test('Judge schedule validation accepts matching selected-strategy schedules across risk and action components', () => {
+  const selected = {
+    id: 'option-a', title: 'Balanced weekly plan',
+    description: 'Reserve 4 hours/week for job applications and 2 hours/week for YouTube production.',
+    rationale: 'Keep both efforts steady.', tradeoffs: [],
+  };
+  const judgeParts = {
+    riskAnalysis: [{ risk: 'The workload may become uneven.', mitigation: 'Keep 4 hours/week for job applications and 2 hours/week for YouTube production.' }],
+    actionPlan: [{ timeframe: 'This week', action: 'Use 4 hours/week for applications and 2 hours/week for YouTube.' }],
+  };
+  assert.deepEqual(judgeScheduleIssues(judgeParts, selected), []);
+});
+
+test('Judge schedule validation rejects conflicting weekly allocations and day/week mismatches', () => {
+  const selected = {
+    id: 'option-a', title: 'Balanced weekly plan',
+    description: 'Reserve 4 hours/week for job applications and 2 hours/week for YouTube production.',
+    rationale: 'Keep both efforts steady.', tradeoffs: [],
+  };
+  const weeklyConflict = judgeScheduleIssues({
+    riskAnalysis: [{ risk: 'Workload imbalance.', mitigation: 'Keep 4 hours/week for job applications.' }],
+    actionPlan: [{ timeframe: 'This week', action: 'Spend 3 hours/week on job applications.' }],
+  }, selected);
+  assert.ok(weeklyConflict.some((issue) => /actionPlan\[0\]\.action includes an unverified numeric schedule/.test(issue)));
+  assert.ok(weeklyConflict.some((issue) => /conflicts with output\.riskAnalysis\[0\]\.mitigation/.test(issue)));
+
+  const unitMismatch = judgeScheduleIssues({
+    riskAnalysis: [{ risk: 'Workload imbalance.', mitigation: 'Keep 2 hours/day for YouTube production.' }],
+    actionPlan: [],
+  }, selected);
+  assert.ok(unitMismatch.some((issue) => /unverified numeric schedule/.test(issue)));
+});
+
+test('Judge schedule validation rejects allocations absent from the selected strategy but ignores dates and scores', () => {
+  const selected = {
+    id: 'option-a', title: 'Measured plan', description: 'Review the plan at day 30 and again at day 90.',
+    rationale: 'Use evidence to adjust.', tradeoffs: [],
+  };
+  assert.deepEqual(judgeScheduleIssues({
+    riskAnalysis: [{ risk: 'Review the score at 82/100.', mitigation: 'Reassess at the 30-day checkpoint.' }],
+    actionPlan: [{ timeframe: 'Next 30 days', action: 'Review results at days 30, 60, and 90; compare the score against 82/100.' }],
+  }, selected), []);
+  assert.ok(judgeScheduleIssues({
+    riskAnalysis: [], actionPlan: [{ timeframe: 'This week', action: 'Allocate 3 hours/week to applications.' }],
+  }, selected).some((issue) => /unverified numeric schedule/.test(issue)));
+});
+
+test('Judge schedule validation does not allow an alternative strategy allocation to stand in for selected evidence', () => {
+  const selected = {
+    id: 'option-a', title: 'Employment first', description: 'Reserve 4 hours/week for job applications.',
+    rationale: 'Protect job search progress.', tradeoffs: [],
+  };
+  const alternative = { id: 'option-b', description: 'Reserve 2 hours/day for YouTube production.' };
+  assert.match(alternative.description, /2 hours\/day/);
+  assert.ok(judgeScheduleIssues({
+    riskAnalysis: [], actionPlan: [{ timeframe: 'This week', action: 'Reserve 2 hours/day for YouTube production.' }],
+  }, selected).some((issue) => /unverified numeric schedule/.test(issue)));
 });

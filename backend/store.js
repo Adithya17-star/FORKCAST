@@ -36,15 +36,23 @@ function validDecision(record) {
       // Earlier versions could persist structurally valid model text that used
       // placeholders. Keep those historical decisions readable while new live
       // outputs remain subject to strict placeholder validation in the workflow.
-      if (stage.status === 'completed' && !validateAgentOutput(key, stage.output, { allowPlaceholders: true })) return false;
+      if (stage.status === 'completed' && !validateAgentOutput(key, stage.output, {
+        allowPlaceholders: true, allowLegacyConfidencePercent: record.integrityVersion !== 3,
+        allowKnownPersistedTitleCutoff: key === 'strategist',
+      })) return false;
       if (stage.error !== undefined && !cleanString(stage.error, 2000)) return false;
       if (stage.notes !== undefined && (!Array.isArray(stage.notes) || stage.notes.length > 5 || !stage.notes.every((note) => cleanString(note, 1000)))) return false;
     }
   }
-  if (record.report !== undefined && record.report !== null && !validateAgentOutput('report', record.report, { allowPlaceholders: true })) return false;
+  if (record.report !== undefined && record.report !== null && !validateAgentOutput('report', record.report, {
+    allowPlaceholders: true, allowLegacyConfidencePercent: record.integrityVersion !== 3,
+  })) return false;
   // Older version-2 records may predate complete Devil's Advocate coverage checks.
   // Keep them readable while new live workflow outputs remain strictly validated.
-  if (record.integrityVersion !== undefined && decisionIntegrityIssues(record, { allowLegacyChallengeCoverage: true }).length) return false;
+  if (record.integrityVersion !== undefined && decisionIntegrityIssues(record, {
+    allowLegacyChallengeCoverage: true,
+    allowLegacyObjectiveMismatch: true,
+  }).length) return false;
   return true;
 }
 
