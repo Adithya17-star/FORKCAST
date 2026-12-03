@@ -225,7 +225,7 @@ export function simulatorClassificationSchemaForStrategyIds(strategyIds) {
   return {
     type: 'object',
     properties: {
-      viableStrategyIds: { type: 'array', minItems: Math.min(2, strategyIds.length), maxItems: strategyIds.length, items: structuredClone(id) },
+      viableStrategyIds: { type: 'array', minItems: 1, maxItems: strategyIds.length, items: structuredClone(id) },
       excludedStrategies: { type: 'array', minItems: 0, maxItems: strategyIds.length, items: excluded },
       strongestOption: structuredClone(id),
       fragilityFactors: structuredClone(outputSchemas.simulator.properties.fragilityFactors),
