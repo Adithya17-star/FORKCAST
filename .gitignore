@@ -9,3 +9,6 @@ data/
 !.env.example
 npm-debug.log*
 .DS_Store
+# Local backups and diagnostic logs
+*.backup-*
+*.log
