@@ -21,7 +21,7 @@ Unlike a one-shot chat response, FORKCAST preserves each stage, validates struct
 
 - Node.js 20 or newer and npm
 - [Ollama](https://ollama.com/download)
-- A local Ollama model (default: `qwen2.5:3b`)
+- A local Ollama model (default: `qwen3:4b`)
 - Optional: a running [SearXNG](https://docs.searxng.org/) instance for external research. The default endpoint is `http://127.0.0.1:8080`.
 
 FORKCAST does not require a paid model API key. If SearXNG is unavailable, analysis continues using local-model reasoning and clearly records that external research was unavailable.
@@ -32,7 +32,7 @@ From the repository directory:
 
 ```powershell
 npm install
-ollama pull qwen2.5:3b
+ollama pull qwen3:4b
 Copy-Item .env.example .env
 npm run dev
 ```
