@@ -93,9 +93,13 @@ FORKCAST is designed for one local user. It does not provide authentication, mul
 
 ## Development with Codex
 
-Document the actual collaboration used for this submission here before submitting:
+FORKCAST was developed through an iterative, human-directed workflow with OpenAI Codex as the coding assistant. The project author defined the product goal and made the final decisions about the six-stage decision workflow, local-first inference, research boundaries, persistence, and user experience. Codex supported repository exploration, implementation and refinement across the React client and Express backend, debugging, and the creation and refinement of automated tests.
 
-- Which features Codex helped implement or debug.
-- Which product, architecture, and UX decisions were made and reviewed by the project author.
-- How tests, build output, and real application behavior were used to verify changes.
-- The relevant Codex session should be supplied through the competition's required `/feedback` session ID field; do not invent or substitute an ID.
+The collaboration emphasized reviewable engineering rather than accepting generated code blindly:
+
+- The author reviewed and directed changes to the agent workflow, schemas, validation rules, model configuration, research handling, persistence, and report presentation.
+- Automated tests were run throughout development to catch regressions in validation, orchestration, persistence, retries, cancellation, and API behavior.
+- The production client was built with Vite before submission preparation.
+- The final local runtime uses Ollama with the `qwen3:4b` model; no paid hosted model API is required.
+
+Codex session evidence and any session identifier requested by the competition must be supplied from the actual Codex project conversation. No session ID is fabricated or included in this repository.
