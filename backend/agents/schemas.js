@@ -73,8 +73,16 @@ const judgeProperties = {
   agentDisagreements: array(agentDisagreement, 0, 4),
 };
 const researchSource = object({
-  title: string(180), url: string(1000), domain: string(100), snippet: string(450, 0),
-});
+  title: string(180),
+  url: string(1000),
+  domain: string(100),
+  snippet: string(450, 0),
+  contentStatus: {
+    type: 'string',
+    enum: ['retrieved', 'insufficient_content', 'retrieval_failed', 'http_error', 'redirect_not_followed', 'unsupported_content_type', 'rejected_url'],
+  },
+  content: string(12000, 0),
+}, ['contentStatus', 'content']);
 const researchReport = object({
   status: { type: 'string', enum: ['available', 'unavailable', 'no_results'] },
   retrievedAt: string(50),
