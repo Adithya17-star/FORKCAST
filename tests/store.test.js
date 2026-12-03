@@ -25,7 +25,7 @@ function knownTitleCutoffStore() {
   };
   return {
     version: 1,
-    settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen2.5:3b', timeoutMs: 120_000, style: 'balanced' },
+    settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen3:4b', timeoutMs: 120_000, style: 'balanced' },
     decisions: [{
       id: 'historical-title-cutoff', title: 'Persisted title compatibility', question: 'Which plan fits?',
       status: 'failed', integrityVersion: 3, createdAt: timestamp, updatedAt: timestamp,
@@ -37,10 +37,10 @@ function knownTitleCutoffStore() {
 test('JSON persistence survives a new store instance and supports search/update/delete', async (t) => {
   const { directory, store } = await tempStore(t);
   await store.addDecision({ id: 'abc', title: 'Career move', question: 'Change jobs?', status: 'completed', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' });
-  await store.updateSettings({ model: 'qwen2.5:3b' });
+  await store.updateSettings({ model: 'qwen3:4b' });
   const reopened = await new JsonStore(directory).init();
   assert.equal((await reopened.getDecision('abc')).title, 'Career move');
-  assert.equal((await reopened.getSettings()).model, 'qwen2.5:3b');
+  assert.equal((await reopened.getSettings()).model, 'qwen3:4b');
   assert.equal((await reopened.listDecisions('career')).length, 1);
   assert.equal(await reopened.deleteDecision('abc'), true);
   assert.equal(await reopened.getDecision('abc'), null);
@@ -72,7 +72,7 @@ test('invalid file is quarantined and interrupted runs are marked safely', async
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   await fs.writeFile(path.join(directory, 'forkcast.json'), '{not json');
   const recovered = await new JsonStore(directory).init();
-  assert.equal((await recovered.getSettings()).model, 'qwen2.5:3b');
+  assert.equal((await recovered.getSettings()).model, 'qwen3:4b');
   const files = await fs.readdir(directory);
   assert.ok(files.some((name) => name.startsWith('forkcast.json.invalid-')));
 
@@ -84,7 +84,7 @@ test('invalid file is quarantined and interrupted runs are marked safely', async
 test('legacy saved decisions without integrity metadata remain valid and readable', () => {
   const legacy = {
     version: 1,
-    settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen2.5:3b', timeoutMs: 120000, style: 'balanced' },
+    settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen3:4b', timeoutMs: 120000, style: 'balanced' },
     decisions: [{
       id: 'legacy-1', title: 'Earlier decision', question: 'What should I choose?', status: 'completed',
       createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
@@ -96,7 +96,7 @@ test('legacy saved decisions without integrity metadata remain valid and readabl
 test('store loading preserves older decisions that contain placeholder strings', () => {
   const historical = {
     version: 1,
-    settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen2.5:3b', timeoutMs: 120_000, style: 'balanced' },
+    settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen3:4b', timeoutMs: 120_000, style: 'balanced' },
     decisions: [{
       id: 'historical-placeholder', title: 'Saved historical analysis', question: 'What should I choose?',
       status: 'failed', error: 'A later agent stage failed.', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', integrityVersion: 2,
@@ -167,7 +167,7 @@ test('store loading preserves version-2 decisions saved before Devil\'s Advocate
   ];
   const historical = {
     version: 1,
-    settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen2.5:3b', timeoutMs: 120_000, style: 'balanced' },
+    settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen3:4b', timeoutMs: 120_000, style: 'balanced' },
     decisions: [{
       id: 'historical-partial-run', title: 'Saved analysis', question: 'Which path should I choose?',
       status: 'failed', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', integrityVersion: 2,
@@ -292,7 +292,7 @@ test('store loads a complete version-2 decision with legacy Judge and report con
   };
   const fixture = {
     version: 1,
-    settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen2.5:3b', timeoutMs: 120_000, style: 'balanced' },
+    settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen3:4b', timeoutMs: 120_000, style: 'balanced' },
     decisions: [decision],
   };
   for (const [stage, saved] of Object.entries(decision.stages)) {
@@ -370,7 +370,7 @@ test('OLLAMA_TIMEOUT_MS overrides a persisted timeout without changing decision 
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const original = {
     version: 1,
-    settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen2.5:3b', style: 'balanced', timeoutMs: 120_000 },
+    settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen3:4b', style: 'balanced', timeoutMs: 120_000 },
     decisions: [],
   };
   await fs.writeFile(path.join(directory, 'forkcast.json'), JSON.stringify(original));
