@@ -72,8 +72,18 @@ const judgeProperties = {
   analystScoreReview: judgeScoreReview,
   agentDisagreements: array(agentDisagreement, 0, 4),
 };
+const researchSource = object({
+  title: string(180), url: string(1000), domain: string(100), snippet: string(450, 0),
+});
+const researchReport = object({
+  status: { type: 'string', enum: ['available', 'unavailable', 'no_results'] },
+  retrievedAt: string(50),
+  note: string(300),
+  sources: array(researchSource, 0, 5),
+});
 const reportProperties = {
   ...judgeProperties,
+  research: researchReport,
   analystScoreReview: scoreReview,
   originalStrategies: strategies(), revisedStrategies: strategies(), comparativeScores: array(comparativeScore, 2, 6),
   strategyTracking,
@@ -83,7 +93,7 @@ const reportProperties = {
   }), 1, 12),
   scenarioAnalysis: simulatorSchema,
 };
-const reportOnlyFields = ['originalStrategies', 'revisedStrategies', 'comparativeScores', 'strategyTracking', 'challengeResolutions', 'scenarioAnalysis'];
+const reportOnlyFields = ['originalStrategies', 'revisedStrategies', 'comparativeScores', 'strategyTracking', 'challengeResolutions', 'scenarioAnalysis', 'research'];
 
 export const outputSchemas = {
   strategist: object(commonStrategy()),

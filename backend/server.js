@@ -1,3 +1,4 @@
+import { SearxngResearch } from './research.js';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -148,7 +149,8 @@ export function createApp({ store, ollama, orchestrator } = {}) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const store = await new JsonStore().init();
   const ollama = new OllamaClient(() => store.getSettings());
-  const orchestrator = new DecisionOrchestrator({ store, ollama });
+  const research = new SearxngResearch();
+  const orchestrator = new DecisionOrchestrator({ store, ollama, research });
   const app = createApp({ store, ollama, orchestrator });
   const server = app.listen(serverPort, '127.0.0.1', () => console.log(`FORKCAST API ready at http://127.0.0.1:${serverPort}`));
 
