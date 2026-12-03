@@ -118,6 +118,31 @@ test('simulator requires linked outcomes for every viable strategy in all three 
   assert.ok(missingScenario.some((issue) => /at least 3 items/.test(issue)));
 });
 
+test('simulator rejects generated placeholder text in scenario evidence', () => {
+  const placeholders = [
+    'sentence for Option_B',
+    'assumption for Option_B',
+    'consequence for Option_D',
+    'earlyWarning for Option_D',
+  ];
+
+  for (const placeholder of placeholders) {
+    const invalid = structuredClone(simulation);
+    invalid.scenarios[1].strategyOutcomes[0].outcome = placeholder;
+
+    const issues = workflowOutputIssues('simulator', invalid, { revision });
+    assert.ok(
+      issues.some((issue) => /unresolved placeholder text/.test(issue)),
+      `Expected rejection for: ${placeholder}`,
+    );
+  }
+
+  assert.deepEqual(
+    workflowOutputIssues('simulator', simulation, { revision }),
+    [],
+  );
+});
+
 test('Judge ranking must match Analyst scores and false highest-score claims are rejected', () => {
   const overrideJudge = {
     ...judge,

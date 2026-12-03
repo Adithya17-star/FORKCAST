@@ -79,17 +79,29 @@ function schemaIssues(schema, value, field = 'output') {
 function placeholderIssues(value, field = 'output', issues = []) {
   if (typeof value === 'string') {
     const normalized = value.trim();
-    const genericPlaceholder = /^(?:\.{3,}|…+|todo|tbd|placeholder|sample text)$/i.test(normalized);
-    const schemaExample = /^(?:string|number|boolean|object|array|integer|null)$/i.test(normalized) &&
+
+    const genericPlaceholder =
+      /^(?:\.{3,}|…+|todo|tbd|placeholder|sample text)$/i.test(normalized);
+
+    const schemaExample =
+      /^(?:string|number|boolean|object|array|integer|null)$/i.test(normalized) &&
       /(?:^|\.)(?:executiveSummary|recommendation)$/.test(field);
-    if (genericPlaceholder || schemaExample) {
+
+    // Catch model-generated filler such as "sentence for Option_B".
+    const templatePlaceholder =
+      /^(?:sentence|assumption|consequence|early.?warning|outcome|rationale|description|reason)\s+for\s+(?:option|strategy)[_\s-]?[a-z0-9]+\b/i.test(normalized);
+
+    if (genericPlaceholder || schemaExample || templatePlaceholder) {
       issues.push(`${field} is unresolved placeholder text; provide decision-specific content.`);
     }
   } else if (Array.isArray(value)) {
     value.forEach((item, index) => placeholderIssues(item, `${field}[${index}]`, issues));
   } else if (value && typeof value === 'object') {
-    for (const [key, item] of Object.entries(value)) placeholderIssues(item, `${field}.${key}`, issues);
+    for (const [key, item] of Object.entries(value)) {
+      placeholderIssues(item, `${field}.${key}`, issues);
+    }
   }
+
   return issues;
 }
 
@@ -425,6 +437,8 @@ export function workflowOutputIssues(stage, output, previous = {}, { allowLegacy
   }
 
   if (stage === 'simulator') {
+    issues.push(...placeholderIssues(output));
+
     const viable = output.viableStrategyIds ?? [];
     const excluded = output.excludedStrategies ?? [];
     const excludedIds = excluded.map((item) => item.strategyId);
