@@ -18,7 +18,7 @@ Example settings update:
 ```json
 {
   "ollamaBaseUrl": "http://127.0.0.1:11434",
-  "model": "qwen2.5:3b",
+  "model": "qwen3:4b",
   "style": "balanced",
   "timeoutMs": 300000
 }
