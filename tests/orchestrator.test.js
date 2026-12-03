@@ -2193,3 +2193,48 @@ test('cancellation stops an in-flight stage and preserves completed output', asy
   assert.equal(saved.stages.strategist.status, 'completed');
   assert.equal(saved.stages.analyst.status, 'cancelled');
 });
+
+test('Judge receives bounded external research evidence in every component prompt', async (t) => {
+  const store = await createStore(t);
+  const evidence = 'FORKCAST_RESEARCH_EVIDENCE_SENTINEL: source reports a measurable market trend.';
+  const judgePrompts = [];
+
+  const research = {
+    search: async () => ({
+      status: 'available',
+      note: 'Test research',
+      retrievedAt: new Date().toISOString(),
+      sources: [{
+        title: 'Research source',
+        domain: 'example.org',
+        url: 'https://example.org/research',
+        contentStatus: 'retrieved',
+        snippet: evidence,
+        content: evidence,
+      }],
+    }),
+  };
+
+  const ollama = {
+    chatJSON: async (prompt, options) => {
+      if (options.stage === 'judge') {
+        judgePrompts.push({ phase: options.phase, prompt });
+      }
+      return outputForStage(options);
+    },
+  };
+
+  const orchestrator = new DecisionOrchestrator({ store, ollama, research });
+  const record = await orchestrator.start({
+    title: 'Verify Judge research context',
+    question: 'Which strategy is best supported by the evidence?',
+  });
+
+  await waitFor(orchestrator.jobs.get(record.id));
+  const saved = await store.getDecision(record.id);
+
+  assert.equal(saved.status, 'completed', saved.error);
+  assert.equal(judgePrompts.length, 7);
+  assert.ok(judgePrompts.every(({ prompt }) => prompt.includes(evidence)));
+  assert.ok(judgePrompts.every(({ prompt }) => prompt.includes('EXTERNAL RESEARCH HANDLING')));
+});
