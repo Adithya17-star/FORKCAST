@@ -23,7 +23,7 @@ const ollamaTimeout = timeoutOverrideMs ?? 300_000;
 
 export const defaults = {
   ollamaBaseUrl: process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434',
-  model: process.env.OLLAMA_MODEL || 'qwen2.5:3b',
+  model: process.env.OLLAMA_MODEL || 'qwen3:4b',
   timeoutMs: ollamaTimeout,
   style: 'balanced',
 };
