@@ -132,9 +132,36 @@ export class JsonStore {
   async updateDecision(id, patch) {
     const index = this.data.decisions.findIndex((record) => record.id === id);
     if (index < 0) return null;
-    this.data.decisions[index] = { ...this.data.decisions[index], ...patch, updatedAt: new Date().toISOString() };
-    await this.persist();
-    return this.data.decisions[index];
+
+    const current = this.data.decisions[index];
+    const updated = {
+      ...current,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+
+    // New version-3 completions must have valid, placeholder-free
+    // Judge and report outputs. Historical records remain readable.
+    if (current.status !== 'completed' &&
+        updated.status === 'completed' &&
+        updated.integrityVersion === 3) {
+      if (!validateAgentOutput('judge', updated.stages?.judge?.output) ||
+          !validateAgentOutput('report', updated.report)) {
+        throw new Error(
+          'Newly completed decisions must contain valid, placeholder-free Judge and report outputs.',
+        );
+      }
+    }
+
+    this.data.decisions[index] = updated;
+    try {
+      await this.persist();
+    } catch (error) {
+      this.data.decisions[index] = current;
+      throw error;
+    }
+
+    return updated;
   }
   async getDecision(id) { return this.data.decisions.find((record) => record.id === id) ?? null; }
   async listDecisions(query = '') {

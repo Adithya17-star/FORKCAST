@@ -309,6 +309,60 @@ test('store loads a complete version-2 decision with legacy Judge and report con
   assert.equal(saved.report.confidence.score, 74);
   const files = await fs.readdir(directory);
   assert.deepEqual(files.filter((name) => name.startsWith('forkcast.json.invalid-')), []);
+  const invalidCompletion = structuredClone(decision);
+  invalidCompletion.id = 'new-invalid-completion';
+  invalidCompletion.status = 'failed';
+  invalidCompletion.integrityVersion = 3;
+  invalidCompletion.report.executiveSummary = 'string';
+  invalidCompletion.report.recommendation = 'string';
+
+  await reopened.addDecision(invalidCompletion);
+
+  await assert.rejects(
+    reopened.updateDecision(invalidCompletion.id, { status: 'completed' }),
+    /placeholder-free Judge and report outputs/,
+  );
+
+  assert.equal(
+    (await reopened.getDecision(invalidCompletion.id)).status,
+    'failed',
+  );
+});
+
+test('store rejects new version-3 completions with placeholder Judge or report text', async (t) => {
+  const { store } = await tempStore(t);
+
+  const decision = {
+    id: 'new-invalid-completion',
+    title: 'Test decision',
+    question: 'Which strategy should be selected?',
+    status: 'failed',
+    integrityVersion: 3,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    stages: {
+      judge: {
+        status: 'completed',
+        output: {
+          executiveSummary: 'A valid decision summary.',
+          recommendation: 'string',
+        },
+      },
+    },
+    report: {
+      executiveSummary: 'A valid decision summary.',
+      recommendation: 'A valid recommendation.',
+    },
+  };
+
+  await store.addDecision(decision);
+
+  await assert.rejects(
+    store.updateDecision(decision.id, { status: 'completed' }),
+    /placeholder-free Judge and report outputs/,
+  );
+
+  assert.equal((await store.getDecision(decision.id)).status, 'failed');
 });
 
 test('OLLAMA_TIMEOUT_MS overrides a persisted timeout without changing decision history', async (t) => {
