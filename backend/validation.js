@@ -68,8 +68,9 @@ function schemaIssues(schema, value, field = 'output') {
     if (schema.maxLength !== undefined && value.length > schema.maxLength) fail(`must be ${schema.maxLength} characters or fewer`);
     if (schema.pattern && !(new RegExp(schema.pattern)).test(value)) fail('contains unsupported characters');
     if (schema.enum && !schema.enum.includes(value)) fail(`must be one of: ${schema.enum.join(', ')}`);
-  } else if (schema.type === 'number') {
+  } else if (schema.type === 'number' || schema.type === 'integer') {
     if (typeof value !== 'number' || !Number.isFinite(value)) return [`${field} must be a number`];
+    if (schema.type === 'integer' && !Number.isInteger(value)) fail('must be an integer');
     if (schema.minimum !== undefined && value < schema.minimum) fail(`must be at least ${schema.minimum}`);
     if (schema.maximum !== undefined && value > schema.maximum) fail(`must be at most ${schema.maximum}`);
   }
