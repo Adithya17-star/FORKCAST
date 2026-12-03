@@ -24,8 +24,8 @@ async function withApi(t) {
     cancel: async () => false,
   };
   const ollama = {
-    status: async () => ({ connected: true, model: 'qwen2.5:3b', modelAvailable: true, models: [{ name: 'qwen2.5:3b', size: 100 }] }),
-    testConnection: async () => ({ ok: true, connected: true, model: 'qwen2.5:3b', modelAvailable: true }),
+    status: async () => ({ connected: true, model: 'qwen3:4b', modelAvailable: true, models: [{ name: 'qwen3:4b', size: 100 }] }),
+    testConnection: async () => ({ ok: true, connected: true, model: 'qwen3:4b', modelAvailable: true }),
   };
   const server = createApp({ store, ollama, orchestrator }).listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
@@ -42,7 +42,7 @@ test('API validates requests, exposes safe settings, and supports decision lifec
   const settingsResponse = await fetch(`${base}/settings`);
   const settings = await settingsResponse.json();
   assert.equal(settingsResponse.status, 200);
-  assert.equal(settings.model, 'qwen2.5:3b');
+  assert.equal(settings.model, 'qwen3:4b');
   assert.equal(settings.timeoutMs, 300_000);
   assert.equal(JSON.stringify(settings).includes('must-not-leak'), false);
 
