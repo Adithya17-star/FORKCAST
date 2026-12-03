@@ -233,7 +233,7 @@ function createMockOllamaProvider(judgeContents, requests) {
   let revisionStrategyIndex = 0;
   let normalIndex = 0;
   const settings = async () => ({
-    ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen2.5:3b', timeoutMs: 10_000, style: 'balanced',
+    ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen3:4b', timeoutMs: 10_000, style: 'balanced',
   });
   const fetchMock = async (_url, options) => {
     const request = JSON.parse(options.body);
@@ -285,7 +285,7 @@ function createMockOllamaProvider(judgeContents, requests) {
     }
     const content = typeof value === 'string' ? value : JSON.stringify(value);
     return new Response(JSON.stringify({
-      model: 'qwen2.5:3b',
+      model: 'qwen3:4b',
       created_at: new Date().toISOString(),
       message: { role: 'assistant', content },
       done: true,
