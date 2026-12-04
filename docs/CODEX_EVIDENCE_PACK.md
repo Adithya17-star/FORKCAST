@@ -174,7 +174,7 @@ npm start
 ### Coding assistant
 
 - **Tool:** OpenAI Codex, used in the iterative, human-directed development workflow described in the README.
-- **Exact Codex model/version:** **AUTHOR TO CONFIRM from the actual Codex session or account UI before submitting.** Do not infer this from the Ollama model. Add the exact displayed model name only after checking.
+- **Codex model / effort as reported by the author:** The author recalls the session as showing **“Luna — Medium.”** This is recorded as the author's wording, not independently verified. “Medium” may describe a thinking-effort setting rather than the underlying model identifier; check the original Codex session/model selector and replace this entry with the exact model label if the challenge requests a model name. Do not infer the Codex model from the Ollama model.
 - **Codex session link or identifier:** Add only if the challenge organizer requests it and the actual session information is available. Do not fabricate a session ID.
 
 ## 4. Evidence capture checklist
