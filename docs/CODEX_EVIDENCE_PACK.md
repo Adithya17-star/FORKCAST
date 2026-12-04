@@ -81,7 +81,7 @@ The challenge asks participants to follow Understand, Plan, Build, Test, Review,
 
 The repository includes automated tests using Node.js's built-in test runner. The documented test coverage includes validation, persistence and recovery, orchestration, agent handoffs, retries, cancellation, research handling, and API routes.
 
-**Author-reported local verification:** 123 tests passed with 0 failures, and `npm run build` completed successfully after the author pulled the latest project changes. This is reported by the author; it has not been independently executed as part of preparing this document.
+**Author-reported local verification:** 123 tests passed with 0 failures, and `npm run build` completed successfully after the author pulled the latest project changes. This is reported by the author; it has not been independently executed as part of preparing this document. A separate supplied Codex screenshot records an earlier check of 119/119 tests and a successful production build; the same screenshot says `git diff --check` found trailing whitespace on changed lines and that those lines were being checked before rerunning the check. The screenshot does not show the final rerun result, so no clean `git diff --check` result is claimed.
 
 **Commands:**
 ```powershell
@@ -174,7 +174,7 @@ npm start
 ### Coding assistant
 
 - **Tool:** OpenAI Codex, used in the iterative, human-directed development workflow described in the README.
-- **Codex model / effort as reported by the author:** The author recalls the session as showing **“Luna — Medium.”** This is recorded as the author's wording, not independently verified. “Medium” may describe a thinking-effort setting rather than the underlying model identifier; check the original Codex session/model selector and replace this entry with the exact model label if the challenge requests a model name. Do not infer the Codex model from the Ollama model.
+- **Codex model / effort as reported by the author:** The supplied Codex screenshot shows the model selector as **“6 Luna”** and the selected thinking effort as **“High.”** Record this as **Luna — High** (screenshot evidence supplied by the author). The screenshot does not establish a more specific underlying model identifier, so do not infer one. Do not confuse the Codex model label with the application runtime model `qwen3:4b`.
 - **Codex session link or identifier:** Add only if the challenge organizer requests it and the actual session information is available. Do not fabricate a session ID.
 
 ## 4. Evidence capture checklist
@@ -182,7 +182,7 @@ npm start
 Before submitting, attach genuine screenshots or links where the form or organizers expect visual proof:
 
 - [ ] Codex conversation or project view showing the actual development work.
-- [ ] Codex model name as displayed in the relevant session/account.
+- [x] Codex model selector and thinking effort captured in the supplied screenshot: “6 Luna” / “High”.
 - [ ] FORKCAST home/dashboard.
 - [ ] Settings page showing the connected local Ollama model `qwen3:4b`.
 - [ ] A real completed run showing all six stages.
@@ -201,7 +201,7 @@ Use a non-sensitive demonstration decision. Do not include API keys, credentials
 - Repository URL: https://github.com/Adithya17-star/FORKCAST
 - Evidence pack URL: https://github.com/Adithya17-star/FORKCAST/blob/master/docs/CODEX_EVIDENCE_PACK.md
 - Live project URL / runnable release: use the public repository and its README setup instructions as the current runnable local delivery reference, unless a hosted deployment or release is created before submission.
-- Codex model: confirm the exact model shown in the Codex session before entering it anywhere.
+- Codex model / effort: screenshot shows “6 Luna” with “High” selected; use that exact visible wording if the form asks.
 
 ## 6. Limitations and honest claims
 
