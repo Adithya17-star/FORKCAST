@@ -82,7 +82,7 @@ npm test
 npm run build
 ```
 
-The latest user-reported local verification before the model-default documentation alignment was **123 tests passing** and a successful Vite production build. The model-default alignment is a subsequent repository change and should be re-run locally before final submission.
+The author reports that, after pulling the latest project changes, **123 tests passed with 0 failures** and `npm run build` completed successfully. These results are author-reported and were not independently executed while preparing this submission pack. Because the subsequent repository changes in this submission-preparation pass are documentation-only, no new application-code verification is claimed here.
 
 ## Demo video plan (about 2 minutes 30 seconds)
 
