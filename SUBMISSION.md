@@ -1,5 +1,9 @@
 # FORKCAST — Submission Pack
 
+## Codex Evidence Pack
+
+The challenge lifecycle evidence for Understand, Plan, Build, Test, Review, Document, Ship, and Automate is documented in [docs/CODEX_EVIDENCE_PACK.md](docs/CODEX_EVIDENCE_PACK.md). It also records model usage, local setup, verification boundaries, and the remaining author-confirmation items.
+
 ## Project title
 
 FORKCAST — Explore Decisions Before You Commit
