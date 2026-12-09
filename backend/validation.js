@@ -343,6 +343,57 @@ export function judgeAlternativeScoreIssues(alternatives, selectedId, analyst) {
   });
 }
 
+export const scenarioOutcomeIssue = 'output.outcome must describe what changes in this scenario in a concrete sentence.';
+
+const scenarioHeading = /^(?:the )?(?:(?:optimistic|realistic|pessimistic) )?(?:scenario|outcome) for\b/;
+const genericScenarioSubject = /^(?:the )?(?:(?:optimistic|realistic|pessimistic) )?(?:scenario|outcome)\b/;
+const changeVerbs = new Set(`accelerate accelerates cancel cancels churn churns close closes collapse collapses decline declines decrease decreases
+  delay delays deplete depletes double doubles drain drains drop drops erode erodes exceed exceeds expire expires fail fails fall falls fell
+  freeze freezes grow grows grew halt halts halve halves hold holds improve improves increase increases jump jumps lag lags leave leaves left
+  lose loses miss misses outpace outpaces recover recovers reduce reduces rise rises rose shorten shortens shrink shrinks shrank sink sinks sank
+  slip slips slow slows soar soars stall stalls stop stops strain strains surge surges taper tapers tighten tightens weaken weakens worsen worsens`.split(/\s+/));
+
+function describesScenarioChange(text) {
+  if (genericScenarioSubject.test(text)) return false;
+  const [, ...predicate] = text.split(' ');
+  return predicate.some((word) => changeVerbs.has(word)) || /\s(?:run|runs|ran) out\b/.test(text);
+}
+
+export function scenarioDetailIssues(scenario, strategies) {
+  const labels = new Set([scenario.type, `${scenario.type} scenario`, ...strategies.flatMap(({ id, title }) => [id, title])].map(normalizedScenarioText));
+  const issues = [];
+  const meaningfulOutcome = (text) => {
+    const normalized = normalizedScenarioText(text);
+    if (!normalized || labels.has(normalized) || /^(?:n a|none|tbd|todo|placeholder|unknown|(?:the )?(?:(?:optimistic|realistic|pessimistic) )?(?:scenario|outcome))$/.test(normalized)) return false;
+    const divider = /[:：;,]|\s+[—–-]\s+|[.!?]\s+/.exec(text);
+    if (divider) {
+      const heading = normalizedScenarioText(text.slice(0, divider.index));
+      if (labels.has(heading) || scenarioHeading.test(heading)) {
+        const consequence = normalizedScenarioText(text.slice(divider.index + divider[0].length));
+        return !labels.has(consequence) && describesScenarioChange(consequence);
+      }
+    }
+    if (scenarioHeading.test(normalized)) return false;
+    return normalized.split(' ').length >= 4 || describesScenarioChange(normalized);
+  };
+  if (!meaningfulOutcome(scenario.outcome)) issues.push(scenarioOutcomeIssue);
+  scenario.strategyOutcomes.forEach((outcome, index) => {
+    const path = `output.strategyOutcomes[${index}]`;
+    if (!meaningfulOutcome(outcome.outcome)) issues.push(`${path}.outcome must describe a strategy-specific event or consequence.`);
+    for (const field of ['assumptions', 'earlyWarnings']) {
+      if (!(outcome[field]?.length) || outcome[field].some((item) => {
+        const text = normalizedScenarioText(item);
+        return labels.has(text) || (text !== 'unknown' && text.split(' ').length < 3) || /^(?:n a|none|assumptions?|early warnings?)$/.test(text);
+      })) issues.push(`${path}.${field} must include a concrete detail or state that it is unknown.`);
+    }
+  });
+  return issues;
+}
+
+function normalizedScenarioText(text) {
+  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
 function scoreLeaderIds(analyst) {
   const max = Math.max(...analyst.evaluations.map((item) => item.score));
   return analyst.evaluations.filter((item) => item.score === max).map((item) => item.strategyId).sort();
@@ -542,7 +593,7 @@ export function workflowOutputIssues(stage, output, previous = {}, { allowLegacy
 /** Strict integrity checks for new records; legacy records remain readable without migration. */
 export function decisionIntegrityIssues(record, options = {}) {
   if (record.integrityVersion === undefined) return [];
-  if (![2, 3, 4].includes(record.integrityVersion)) return ['Unsupported decision integrity version.'];
+  if (![2, 3, 4, 5].includes(record.integrityVersion)) return ['Unsupported decision integrity version.'];
   const issues = [];
   const sequence = ['strategist', 'analyst', 'devilsAdvocate', 'revision', 'simulator', 'judge'];
   const outputs = {};
@@ -553,12 +604,16 @@ export function decisionIntegrityIssues(record, options = {}) {
     if (crossIssues.length) issues.push(...crossIssues.map((issue) => `stages.${stage}: ${issue}`));
     outputs[stage] = saved.output;
   }
-  if (record.integrityVersion === 4) {
+  if (record.integrityVersion >= 4) {
     const expected = evaluateDecision(record, outputs);
     if (!isDeepStrictEqual(record.assessment, expected)) issues.push('Saved decision assessment must match the supplied inputs and validated stage outputs.');
     if (outputs.simulator?.excludedStrategies?.length) issues.push('Phase 1 scenarios must cover all revised strategies.');
     if (outputs.judge && (!eligibleRecommendationIds(expected).includes(outputs.judge.recommendedStrategyId) || judgeComplianceIssues(outputs.judge, expected, outputs.judge.recommendedStrategyId).length)) {
       issues.push('Judge recommendation must respect the hard constraint assessment.');
+    }
+    if (record.integrityVersion === 5) {
+      for (const scenario of outputs.simulator?.scenarios ?? []) issues.push(...scenarioDetailIssues(scenario, outputs.revision?.strategies ?? []));
+      if (outputs.judge && outputs.analyst) issues.push(...judgeAlternativeScoreIssues(outputs.judge.alternatives, outputs.judge.recommendedStrategyId, outputs.analyst));
     }
   }
   if (record.stages?.revision?.status === 'completed') {
@@ -597,7 +652,7 @@ export function decisionIntegrityIssues(record, options = {}) {
         item.mitigationStatus !== resolution.mitigationStatus || item.mitigationEvidence !== resolution.mitigationEvidence;
     })) issues.push('Completed report challenge decisions must match the revision stage.');
     if (record.report?.recommendedStrategyId !== record.stages?.judge?.output?.recommendedStrategyId) issues.push('Completed report recommendation must match the validated Judge output.');
-    if (record.integrityVersion === 4 && (!outputs.judge || Object.entries(outputs.judge).some(([key, value]) => !isDeepStrictEqual(report?.[key], value)))) {
+    if (record.integrityVersion >= 4 && (!outputs.judge || Object.entries(outputs.judge).some(([key, value]) => !isDeepStrictEqual(report?.[key], value)))) {
       issues.push('Completed report narrative and evidence rating must match the validated Judge output.');
     }
   }

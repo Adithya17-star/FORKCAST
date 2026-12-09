@@ -4,9 +4,28 @@ const statuses = {
 };
 const stageNames = { strategist: 'Strategist', analyst: 'Analyst', devilsAdvocate: 'Devil’s Advocate', revision: 'Revision', simulator: 'Simulator', judge: 'Judge' };
 const numeric = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 15 });
-const quantity = (value, unit) => value == null ? 'Unknown' : `${numeric.format(value)} ${unit}`;
+const quantity = (value, unit) => value == null ? 'Unknown' : `${numeric.format(value)} ${unit ?? '(unit unrecorded)'}`;
 const month = (value) => value == null ? '' : ` at month ${value}`;
 const metric = (value) => value.replaceAll('_', ' ');
+const estimateLabel = {
+  supported: 'Model estimate based on stated assumptions',
+  unsupported: 'Unsupported model estimate',
+  narrative_only: 'Unmatched narrative claim',
+  conflicting: 'Conflicting measurement',
+  unreconciled: 'Unreconciled scenario estimate',
+};
+
+function estimateLine(entry) {
+  const label = entry.source === 'target' ? 'Target or requirement, excluded from compliance' : estimateLabel[entry.evidence] ?? 'Model estimate';
+  return `${label} · ${metric(entry.metric)} · ${quantity(entry.value, entry.unit)}${month(entry.month)} — ${entry.basis}`;
+}
+
+function calculationLine({ challengeId, status, claimed, computed, unit }) {
+  const amount = (value) => unit ? quantity(value, unit) : value == null ? 'Unknown' : numeric.format(value);
+  if (status === 'correct') return `${challengeId} · Arithmetic checked · ${amount(computed)}. This verifies the operation only.`;
+  if (status === 'incorrect') return `${challengeId} · Incorrect arithmetic · claimed ${amount(claimed)}, computed ${amount(computed)}.`;
+  return `${challengeId} · Arithmetic unverified.`;
+}
 
 export function visibleAgentItems(items = []) {
   return [...new Set(items.flatMap((item) => {
@@ -52,16 +71,18 @@ export function assessmentViewData(assessment, strategyName) {
     unmeasured: assessment.unmeasured.map((item) => `${item.kind === 'hard' ? 'Hard constraint' : 'Objective'} · ${item.label} — Unknown`),
     baselineChecks: assessment.baselineChecks.map(checkRow),
     fixedCostLines,
+    calculations: (assessment.calculations ?? []).map(calculationLine),
     findings,
     criticalUnknowns: visibleAgentItems(assessment.criticalUnknowns),
     strategies: assessment.strategies.map((item) => ({
       id: item.strategyId, name: strategyName(item.strategyId),
       compliance: item.compliance, complianceText: item.compliance === 'not_applicable' ? 'No applicable hard constraints recorded' : statuses[item.compliance],
       checks: item.checks.map(checkRow),
-      estimates: item.estimates.map((entry) => `${metric(entry.metric)} · ${quantity(entry.value, entry.unit)}${month(entry.month)} — ${entry.basis}`),
+      estimates: item.estimates.map(estimateLine),
       scenarios: item.scenarios.map((scenario) => ({
         type: scenario.type,
         checks: scenario.checks.map(checkRow),
+        estimates: assessment.version === 5 ? scenario.estimates.map(estimateLine) : [],
         reconciliations: scenario.reconciliations.map((entry) => `${metric(entry.metric)} changes from ${quantity(entry.baseline, entry.unit)} to ${quantity(entry.value, entry.unit)}${month(entry.month)} · ${entry.explanation}`),
       })),
       findings: findings.filter((entry) => entry.strategyIds.includes(item.strategyId)),
@@ -78,10 +99,11 @@ export function assessmentMarkdown(view) {
   return '\n## Decision integrity\n\n' + [view.readiness, view.noFullyCompliant, bullets(view.blockers)].filter(Boolean).join('\n\n') + '\n\n' +
     section('Supplied measurements', view.facts) +
     section('Computed baseline assuming no revenue or additional expenditure', view.fixedCostLines) +
+    section('Arithmetic checks', view.calculations) +
     section('Unmeasured requirements', view.unmeasured) + section('Baseline requirement checks', checks(view.baselineChecks)) +
     section('Critical unknowns', view.criticalUnknowns) + section('Integrity findings', checks(view.findings)) +
     view.strategies.map((strategy) => `### ${strategy.name}\n\n**Hard constraint compliance:** ${strategy.complianceText}\n\n${bullets([
-      ...checks(strategy.checks), ...strategy.estimates.map((estimate) => `Model estimate · ${estimate}`), ...checks(strategy.challenges),
-      ...strategy.scenarios.flatMap((scenario) => [...checks(scenario.checks), ...scenario.reconciliations].map((text) => `${scenario.type} · ${text}`)),
+      ...checks(strategy.checks), ...strategy.estimates, ...checks(strategy.challenges),
+      ...strategy.scenarios.flatMap((scenario) => [...checks(scenario.checks), ...scenario.estimates, ...scenario.reconciliations].map((text) => `${scenario.type} · ${text}`)),
     ])}\n\n`).join('');
 }

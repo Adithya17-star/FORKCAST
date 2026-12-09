@@ -1,6 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analysisViewData, confidencePercent, reportMarkdown } from '../src/api.js';
+import { analysisViewData, confidencePercent, executionStageLabel, executionStageStatus, formatDate, reportMarkdown } from '../src/api.js';
+
+test('execution log labels use stage status before timestamps', () => {
+  const startedAt = '2026-12-09T16:36:31.864Z';
+  const completedAt = '2026-12-09T16:55:12.583Z';
+  assert.equal(executionStageLabel({ status: 'failed', startedAt }, 'failed'), 'Failed');
+  assert.equal(executionStageLabel({ status: 'cancelled', startedAt }, 'cancelled'), 'Cancelled');
+  assert.equal(executionStageLabel({ status: 'thinking', startedAt }, 'running'), 'Currently running');
+  assert.equal(executionStageLabel({ status: 'thinking', startedAt }, 'interrupted'), 'Interrupted');
+  assert.equal(executionStageStatus({ status: 'thinking', startedAt }, 'failed'), 'failed');
+  assert.equal(executionStageLabel({ status: 'completed', completedAt }, 'failed'), formatDate(completedAt));
+  assert.equal(executionStageLabel({ status: 'completed' }), 'Completed');
+  assert.equal(executionStageLabel({ status: 'waiting', startedAt }), 'Awaiting previous stage');
+  assert.equal(executionStageLabel(undefined), 'Awaiting previous stage');
+});
 
 const original = [{ id: 'local', title: 'Local AI', description: 'Run open models locally.' }];
 const revised = [{ id: 'local', title: 'Local AI with fallback', description: 'Keep local inference with a fallback plan.' }];

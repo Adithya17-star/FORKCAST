@@ -31,8 +31,24 @@ export function formatDate(value) {
   return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(value));
 }
 
+export function executionStageStatus(stage, analysisStatus) {
+  if (stage?.status === 'thinking' && ['failed', 'cancelled', 'interrupted'].includes(analysisStatus)) return analysisStatus;
+  return stage?.status ?? 'waiting';
+}
+
+export function executionStageLabel(stage, analysisStatus) {
+  switch (executionStageStatus(stage, analysisStatus)) {
+    case 'completed': return stage.completedAt ? formatDate(stage.completedAt) : 'Completed';
+    case 'thinking': return 'Currently running';
+    case 'failed': return 'Failed';
+    case 'cancelled': return 'Cancelled';
+    case 'interrupted': return 'Interrupted';
+    default: return 'Awaiting previous stage';
+  }
+}
+
 export function confidencePercent(record, score) {
-  return [3, 4].includes(record?.integrityVersion) ? Number((score * 100).toFixed(1)) : score;
+  return [3, 4, 5].includes(record?.integrityVersion) ? Number((score * 100).toFixed(1)) : score;
 }
 
 export function strategyName(record, id) {

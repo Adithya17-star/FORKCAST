@@ -10,11 +10,11 @@ export function StrategyAssessment({ strategy, compact = false }) {
   return <div className="strategy-integrity">
     <p data-status={strategy.compliance}><b>Hard constraint compliance</b> · {strategy.complianceText}</p>
     <AssessmentList items={strategy.checks} />
-    {!compact && <AssessmentList items={strategy.estimates.map((estimate) => `Model estimate · ${estimate}`)} />}
+    {!compact && <AssessmentList items={strategy.estimates} />}
     <AssessmentList items={strategy.challenges} />
     {compact && <AssessmentList items={strategy.findings} />}
-    {strategy.scenarios.map(({ type, checks, reconciliations }) => (checks.length > 0 || reconciliations.length > 0) && (
-      <div key={type} className="scenario-integrity"><b>{type}</b><AssessmentList items={[...checks, ...reconciliations]} /></div>
+    {strategy.scenarios.map(({ type, checks, estimates, reconciliations }) => (checks.length > 0 || estimates.length > 0 || reconciliations.length > 0) && (
+      <div key={type} className="scenario-integrity"><b>{type}</b><AssessmentList items={[...checks, ...(!compact ? estimates : []), ...reconciliations]} /></div>
     ))}
   </div>;
 }
@@ -24,6 +24,7 @@ export default function DecisionAssessment({ view }) {
   const sections = [
     ['Supplied measurements', view.facts],
     ['Computed baseline assuming no revenue or additional expenditure', view.fixedCostLines],
+    ['Arithmetic checks', view.calculations],
     ['Unmeasured requirements', view.unmeasured],
     ['Baseline requirement checks', view.baselineChecks],
     ['Critical unknowns', view.criticalUnknowns],

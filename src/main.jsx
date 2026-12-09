@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { api, AGENT_META, PIPELINE, analysisViewData, confidencePercent, formatDate, strategyName, downloadReport, encode } from './api.js';
+import { api, AGENT_META, PIPELINE, analysisViewData, confidencePercent, executionStageLabel, executionStageStatus, formatDate, strategyName, downloadReport, encode } from './api.js';
 import DecisionAssessment, { AssessmentList, StrategyAssessment } from './DecisionAssessment.jsx';
 import DecisionMeasuresFields, { serializeMeasures } from './DecisionMeasuresFields.jsx';
 import { visibleAgentItems } from './decision-assessment.js';
@@ -103,7 +103,13 @@ function App() {
             if (event.status === 'completed') next.currentStage = null;
           }
           if (event.type === 'completed') { next.status = 'completed'; next.report = event.report; next.currentStage = null; next.completedAt = event.at; }
-          if (event.type === 'failed' || event.type === 'cancelled') { next.status = event.type; next.error = event.error; next.currentStage = null; }
+          if (event.type === 'failed' || event.type === 'cancelled') {
+            next.status = event.type;
+            next.error = event.error;
+            next.currentStage = null;
+            const stage = next.stages?.[event.stage];
+            if (stage?.status === 'thinking') next.stages[event.stage] = { ...stage, status: event.type, error: event.error };
+          }
           return next;
         });
         if (['completed', 'failed', 'cancelled'].includes(event.type)) {
@@ -412,7 +418,11 @@ function LiveView({ record, feed }) {
     const latest = [...stages].reverse().find(([, stage]) => stage.output || stage.error);
     const status = active?.[1].status ?? (stages.some(([, stage]) => stage.status === 'failed') ? 'failed' : stages.some(([, stage]) => stage.status === 'cancelled') ? 'cancelled' : stages.length && stages.every(([, stage]) => stage.status === 'completed') ? 'completed' : 'waiting');
     return <div className={`agent-panel ${status}`} key={agent.key}><div className="agent-panel-head"><div className={`agent-avatar ${agent.tone}`}>{agent.mark}</div><div><span>{agent.tag}</span><b>{agent.name}</b></div><span className={`agent-status ${status}`}>{status === 'thinking' && <i></i>}{status}</span></div>{stages.map(([key, stage]) => <div className="stage-chip" key={key}><span>{key === 'revision' ? 'REVISION PASS' : key.toUpperCase()}</span><b className={stage.status}>{stage.status}</b></div>)}{latest?.[1].error && <p className="agent-error">{latest[1].error}</p>}{latest?.[1].output && <AgentOutput record={record} agentKey={agent.key} stages={stages} assessment={assessment} />}{!stages.length && <div className="agent-wait">Output appears here when this agent runs.</div>}</div>;
-  })}</div><div className="execution-log"><div className="log-head"><div><span className="eyebrow">EXECUTION LOG</span><b>Agent sequence</b></div><span>{record.status === 'running' ? <><i className="live-pulse"></i> LIVE</> : record.status.toUpperCase()}</span></div><div className="log-list">{PIPELINE.map(([key, label], index) => { const stage = record.stages?.[key]; return <div className={`log-row ${stage?.status ?? 'waiting'}`} key={key}><span className="log-index">{String(index + 1).padStart(2, '0')}</span><div className="log-detail"><b>{label}</b><small>{stage?.completedAt ? formatDate(stage.completedAt) : stage?.startedAt ? 'Currently running' : 'Awaiting previous stage'}</small></div><span className="log-state">{stage?.status === 'completed' ? '✓' : stage?.status === 'thinking' ? <i className="tiny-spinner"></i> : stage?.status === 'failed' ? '!' : '·'}</span></div>; })}</div>{record.error && <div className="error-callout"><b>Analysis stopped</b><p>{record.error}</p><small>Completed stages and their outputs remain in local history.</small></div>}</div><DecisionAssessment view={assessment} /></div>;
+  })}</div><div className="execution-log"><div className="log-head"><div><span className="eyebrow">EXECUTION LOG</span><b>Agent sequence</b></div><span>{record.status === 'running' ? <><i className="live-pulse"></i> LIVE</> : record.status.toUpperCase()}</span></div><div className="log-list">{PIPELINE.map(([key, label], index) => {
+    const stage = record.stages?.[key];
+    const status = executionStageStatus(stage, record.status);
+    return <div className={`log-row ${status}`} key={key}><span className="log-index">{String(index + 1).padStart(2, '0')}</span><div className="log-detail"><b>{label}</b><small>{executionStageLabel(stage, record.status)}</small></div><span className="log-state">{status === 'completed' ? '✓' : status === 'thinking' ? <i className="tiny-spinner"></i> : status === 'failed' ? '!' : '·'}</span></div>;
+  })}</div>{record.error && <div className="error-callout"><b>Analysis stopped</b><p>{record.error}</p><small>Completed stages and their outputs remain in local history.</small></div>}</div><DecisionAssessment view={assessment} /></div>;
 }
 
 function AgentOutput({ record, agentKey, stages, assessment }) {

@@ -1,4 +1,6 @@
 import { asOfMonth, currencyValues, decisionMeasures, financialFacts, financialMeasurement, fixedCashBaseline, measureKey, metricLabel } from './decision-measures.js';
+import { checkArithmetic } from './decision-calculations.js';
+import { narrativeMeasurements, reconcileProjections } from './projection-evidence.js';
 
 const fits = (left, operator, right) => ({ '>=': left >= right, '>': left > right, '<=': left <= right, '<': left < right, '=': left === right })[operator];
 const sentences = (texts) => texts.filter(Boolean).flatMap((text) => text.split(/\n|;|(?<=[.!?])\s+|,\s+(?=[a-z])|\band\s+(?=(?:ending|cash|monthly)\b)/i));
@@ -15,10 +17,13 @@ function projections(item, texts, horizon) {
 }
 
 function read(entries, requirement) {
-  const comparable = entries.filter((entry) => measureKey(entry) === measureKey(requirement));
+  const comparable = entries.filter((entry) => entry.source !== 'target' && measureKey(entry) === measureKey(requirement));
   if (!comparable.length) return { status: 'unknown', value: null, reason: entries.some((entry) => entry.metric === requirement.metric) ? 'Unit or time horizon differs or is missing.' : 'No matching value was supplied or projected.' };
   if (comparable.some((entry) => entry.value !== comparable[0].value)) return { status: 'unknown', value: null, reason: 'Conflicting values for the same unit and month.' };
-  return { status: fits(comparable[0].value, requirement.operator, requirement.value) ? 'satisfied' : 'violated', value: comparable[0].value, source: comparable[0].source };
+  if (comparable.some((entry) => entry.evidence === 'conflicting')) return { status: 'unknown', value: null, reason: 'Narrative and structured measurements could not be reconciled.' };
+  const usable = comparable.find((entry) => entry.evidence === undefined || entry.evidence === 'supported');
+  if (!usable) return { status: 'unknown', value: null, reason: 'A supported, reconciled measurement is needed.' };
+  return { status: fits(usable.value, requirement.operator, requirement.value) ? 'satisfied' : 'violated', value: usable.value, source: usable.source };
 }
 
 function forecastIssues(entries, requirements, add) {
@@ -118,6 +123,7 @@ function challengeEvidence(outputs, measures, add) {
 }
 
 export function evaluateDecision(input, outputs = {}) {
+  const refined = input.integrityVersion === 5;
   const measures = decisionMeasures(input);
   const findings = [];
   const add = (stage, code, message, strategyIds = []) => {
@@ -127,10 +133,16 @@ export function evaluateDecision(input, outputs = {}) {
   };
   const original = outputs.strategist?.strategies ?? [];
   const evaluations = new Map((outputs.analyst?.evaluations ?? []).map((item) => [item.strategyId, item]));
+  const collect = (item, texts, stage, strategyId) => {
+    if (!refined) return projections(item, texts, measures.horizon);
+    const { entries, findings: issues } = reconcileProjections(item?.projections, texts);
+    for (const issue of issues) add(stage, issue.code, issue.message, [strategyId]);
+    return entries;
+  };
   const originalEstimates = new Map(original.map((item) => {
     const evaluation = evaluations.get(item.id);
-    return [item.id, [...projections(item, [item.description, item.rationale], measures.horizon),
-      ...projections(evaluation, [], measures.horizon)]];
+    return [item.id, [...collect(item, [item.description, item.rationale], 'strategist', item.id),
+      ...collect(evaluation, [], 'analyst', item.id)]];
   }));
   const { requirements, unmeasured } = measures;
   const strategyRequirements = requirements.filter((item) => item.scope === 'strategy');
@@ -148,10 +160,29 @@ export function evaluateDecision(input, outputs = {}) {
   }));
   checkComparisons(outputs.analyst, original, originalEstimates, strategyRequirements, (...args) => add('analyst', ...args));
   const challenges = challengeEvidence(outputs, measures, (code, message, ids) => add(code === 'unverified_resolution' ? 'revision' : 'devilsAdvocate', code, message, ids));
+  const calculations = refined ? (outputs.devilsAdvocate?.challenges ?? []).flatMap((challenge) => checkArithmetic(
+    challenge.calculations,
+    [challenge.weakness, challenge.failureCondition, challenge.counterargument, challenge.mitigation],
+  ).map((calculation) => {
+    const { status, claimed, computed, unit } = calculation;
+    if (status === 'incorrect') add('devilsAdvocate', 'incorrect_arithmetic', `${challenge.challengeId}: arithmetic gives ${computed}${unit ? ` ${unit}` : ''}. The model claimed ${claimed}.`, [challenge.strategyId]);
+    if (status === 'unverified') add('devilsAdvocate', 'unverified_arithmetic', `${challenge.challengeId}: the arithmetic claim could not be verified.`, [challenge.strategyId]);
+    return { ...calculation, challengeId: challenge.challengeId, strategyId: challenge.strategyId };
+  })) : [];
+  if (refined) for (const scenario of outputs.simulator?.scenarios ?? []) {
+    if (narrativeMeasurements([scenario.outcome, ...(scenario.assumptions ?? []), ...(scenario.consequences ?? []), ...(scenario.earlyWarnings ?? [])]).length) {
+      add('simulator', 'unlinked_scenario_measurement', `${scenario.type}: an overview measurement has no strategy ID. Use the strategy-specific estimates for comparison.`);
+    }
+  }
+  for (const challenge of challenges) {
+    if (challenge.status === 'resolved' && calculations.some((item) => item.challengeId === challenge.challengeId && item.status !== 'correct')) {
+      Object.assign(challenge, { status: 'unresolved', evidence: null, evidenceSource: null });
+    }
+  }
 
   const strategies = (outputs.revision?.strategies ?? original).map((strategy) => {
     const strategyId = strategy.id;
-    const estimates = outputs.revision ? projections(strategy, [strategy.description, strategy.rationale], measures.horizon) : originalEstimates.get(strategyId);
+    const estimates = outputs.revision ? collect(strategy, [strategy.description, strategy.rationale], 'revision', strategyId) : originalEstimates.get(strategyId);
     forecastIssues(estimates, strategyRequirements, (code, message) => add(outputs.revision ? 'revision' : 'strategist', code, message, [strategyId]));
     const checks = requirements.map((item) => ({ requirementId: item.id, ...(item.scope === 'baseline'
       ? { status: 'not_applicable', value: null, reason: 'Evaluated once against the supplied baseline.' }
@@ -159,15 +190,21 @@ export function evaluateDecision(input, outputs = {}) {
     const scenarios = (outputs.simulator?.scenarios ?? []).flatMap((scenario) => {
       const outcome = scenario.strategyOutcomes?.find((item) => item.strategyId === strategyId);
       if (!outcome) return [];
-      const scenarioEstimates = projections(outcome, [outcome.outcome, ...outcome.consequences], measures.horizon);
+      const narrative = [outcome.outcome, ...outcome.consequences, ...(refined ? [...outcome.assumptions, ...outcome.earlyWarnings] : [])];
+      const { entries: scenarioEstimates, findings: scenarioFindings } = refined
+        ? reconcileProjections(outcome.projections, narrative)
+        : { entries: projections(outcome, narrative, measures.horizon), findings: [] };
       const flag = (code, message) => add('simulator', code, `${scenario.type}: ${message}`, [strategyId]);
+      for (const issue of scenarioFindings) flag(issue.code, issue.message);
       forecastIssues(scenarioEstimates, strategyRequirements, flag);
       const reconciliations = [];
       for (const estimate of scenarioEstimates) {
-        const references = estimates.filter((entry) => measureKey(entry) === measureKey(estimate));
+        if (refined && estimate.evidence !== 'supported') continue;
+        const references = estimates.filter((entry) => measureKey(entry) === measureKey(estimate) && (!refined || entry.evidence === 'supported'));
         if (!references.length || references.some((entry) => entry.value !== references[0].value)) {
           if (estimates.some((entry) => entry.metric === estimate.metric) && !references.length) flag('scenario_unit_or_horizon', `${metricLabel(estimate.metric)} unit or month differs from the revised projection. The values cannot be reconciled.`);
           else if (estimate.change) flag('scenario_missing_baseline', `${metricLabel(estimate.metric)} includes a numeric change without a unique matching revised value.`);
+          if (refined && estimate.change) estimate.evidence = 'unreconciled';
           continue;
         }
         const base = references[0].value;
@@ -176,14 +213,15 @@ export function evaluateDecision(input, outputs = {}) {
           reconciliations.push({ metric: estimate.metric, unit: estimate.unit, month: estimate.month ?? null, baseline: base, value: estimate.value, ...estimate.change });
         } else {
           flag('unexplained_scenario_difference', `${metricLabel(estimate.metric)} changes from ${base} to ${estimate.value} ${estimate.unit}${estimate.month ? ` at month ${estimate.month}` : ''} without a matching quantified explanation.`);
+          if (refined) estimate.evidence = 'unreconciled';
         }
       }
       return { type: scenario.type, estimates: scenarioEstimates, reconciliations, checks: strategyRequirements.map((item) => ({ requirementId: item.id, ...read(scenarioEstimates, item) })) };
     });
     for (const risk of outputs.judge?.recommendedStrategyId === strategyId ? outputs.judge.riskAnalysis ?? [] : []) {
       for (const estimate of projections(null, [risk.risk], measures.horizon)) {
-        const matching = estimates.filter((item) => measureKey(item) === measureKey(estimate));
-        if (matching.every((item) => item.value !== estimate.value) && !scenarios.some((scenario) => scenario.estimates.some((item) => measureKey(item) === measureKey(estimate) && item.value === estimate.value))) {
+        const matches = (item) => measureKey(item) === measureKey(estimate) && item.value === estimate.value && (!refined || item.evidence === 'supported');
+        if (!estimates.some(matches) && !scenarios.some((scenario) => scenario.estimates.some(matches))) {
           add('judge', 'unsupported_risk_number', `Risk register ${metricLabel(estimate.metric)} has no matching revised or scenario projection. Verify its assumptions and source.`, [strategyId]);
         }
       }
@@ -220,6 +258,7 @@ export function evaluateDecision(input, outputs = {}) {
   const selectionBlockers = selected ? blockers(selected) : [];
   return {
     ...measures, fixedCash: fixedCashBaseline(measures), baselineChecks, strategies, findings, challenges,
+    ...(refined ? { version: 5, calculations } : {}),
     criticalUnknowns: outputs.analyst?.keyUnknowns ?? [], noFullyCompliant,
     recommendation: selected ? { strategyId: selected.strategyId, status: selectionBlockers.length ? 'conditional' : 'ready', blockers: selectionBlockers } : null,
   };
@@ -231,6 +270,7 @@ export function eligibleRecommendationIds(assessment) {
 }
 
 export function judgeComplianceIssues(output, assessment, strategyId) {
+  if (assessment.version === 5) return refinedJudgeIssues(output, assessment, strategyId);
   const strategy = assessment.strategies.find((item) => item.strategyId === strategyId);
   if (!strategy) return [];
   const phrases = sentences([output.executiveSummary, output.recommendation, ...(output.reasons ?? []), output.confidence?.rationale]);
@@ -243,4 +283,50 @@ export function judgeComplianceIssues(output, assessment, strategyId) {
     (gap('monthly_revenue') && /\b(?:satisfies|meets|achieves|exceeds) (?:the )?(?:target monthly revenue|(?:monthly )?revenue target)\b/i.test(phrase))
   ));
   return mismatch ? ['Judge narrative asserts that the selected strategy meets a violated or unverified requirement. State the gap and the verification or revision needed.'] : [];
+}
+
+function refinedJudgeIssues(output, assessment, strategyId) {
+  const decisionText = [output.executiveSummary, output.recommendation, ...(output.reasons ?? []), output.confidence?.rationale,
+    ...(output.riskAnalysis ?? []).flatMap(({ risk, mitigation }) => [risk, mitigation])];
+  const groups = [{ strategyId, texts: decisionText }, ...(output.alternatives ?? []).map((item) => ({ strategyId: item.strategyId, texts: [item.whyNot] }))];
+  const issues = [];
+  const caveat = /\b(?:if|unless|cannot|does not|neither|not fully|no fully|would need|only when|subject to|until|fails? to|unverified|unconfirmed|has yet to|needs? verification)\b/i;
+  const modeled = /\b(?:scenario|simulation|projection|project(?:s|ed|ing)|estimat(?:e|es|ed|ing)|assuming|would|could|may|hypothetical)\b/i;
+  const funding = /\b(?:meets?|satisfies?|respects?|complies with)\s+(?:all|every|each|the)\s+(?:hard\s+)?(?:constraints?|requirements?)\b|\bfully compliant\b/i;
+  const assertReserve = /\b(?:maintains|maintaining|maintained|will maintain|keeps?|satisfies?|meets?|achieves?|clears?|exceeds?)\s+(?:(?:the|a|its)\s+)?(?:(?:minimum|required|ending)\s+)*cash reserves?\b|\bcash reserves?\s+(?:will\s+)?(?:stays?|remains?|is maintained)\b/i;
+  const assertRevenue = /\b(?:meets?|achieves?|satisfies?|exceeds?|reaches?)\s+(?:the\s+)?(?:target monthly revenue|(?:monthly )?revenue target)\b/i;
+  if (assessment.recommendation?.status === 'conditional' && output.recommendation &&
+      /\b(?:adopt|commit to|launch|proceed with|pursue|implement|choose)\b/i.test(output.recommendation) &&
+      !caveat.test(output.recommendation) && !/\b(?:conditional|depends on|pending|only after|before (?:committing|acting|proceeding))\b/i.test(output.recommendation)) {
+    issues.push('Judge recommendation must state what to verify before committing to the conditional strategy.');
+  }
+  for (const group of groups) {
+    const strategy = assessment.strategies.find((item) => item.strategyId === group.strategyId);
+    if (!strategy) continue;
+    const texts = group.texts.filter(Boolean);
+    const unsupportedStress = assessment.findings.some(({ code, strategyIds }) => strategyIds.includes(group.strategyId) &&
+      ['incorrect_arithmetic', 'unverified_arithmetic', 'unverified_financial_challenge', 'unverified_cash_stress'].includes(code));
+    if (checkArithmetic([], texts).some((claim) => claim.status === 'incorrect')) issues.push(`Judge text for ${group.strategyId} repeats incorrect arithmetic. Use the verified calculation or describe the uncertainty without the equation.`);
+    const unsafe = sentences(texts).some((phrase) => {
+      if (caveat.test(phrase)) return false;
+      if (funding.test(phrase) && ['violated', 'unknown'].includes(strategy.compliance)) return true;
+      if (unsupportedStress && currencyValues(phrase).length &&
+          /\b(?:cash shortfall|funding (?:gap|shortfall)|(?:cash|capital) (?:would be |is )?depleted|additional (?:cash|capital|funding))\b/i.test(phrase) &&
+          !/\b(?:hypothesis|hypothetical|assuming|under the assumption)\b/i.test(phrase)) return true;
+      const claims = narrativeMeasurements([phrase]);
+      if (modeled.test(phrase)) {
+        const estimates = [...strategy.estimates, ...strategy.scenarios.flatMap((scenario) => scenario.estimates)];
+        return claims.some((claim) => !estimates.some((estimate) => estimate.evidence === 'supported' &&
+          estimate.value === claim.value && measureKey(estimate) === measureKey(claim)));
+      }
+      const checks = [...strategy.checks, ...assessment.baselineChecks];
+      const needsQualification = (metric) => checks.some((check) => check.status !== 'not_applicable' &&
+        (check.status !== 'satisfied' || check.source === 'model_estimate') &&
+        assessment.requirements.some((item) => item.id === check.requirementId && item.metric === metric));
+      return (assertReserve.test(phrase) && needsQualification('cash_reserve')) || (assertRevenue.test(phrase) && needsQualification('monthly_revenue')) ||
+        claims.some((measurement) => needsQualification(measurement.metric));
+    });
+    if (unsafe) issues.push(`Judge text for ${group.strategyId} treats a requirement or estimate as confirmed. Qualify the modeled result within the same claim and state what remains to verify.`);
+  }
+  return issues;
 }

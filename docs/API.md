@@ -85,15 +85,19 @@ New completed reports include:
 - `analystScoreReview`, including the Judge's selected strategy, exact score, top score leaders, and any override reason.
 - `challengeResolutions`, with the disposition, rationale and any model-reported mitigation status or evidence for each challenge.
 - `agentDisagreements`, documenting earlier agent recommendations that differ from the Judge's selection.
-- `scenarioAnalysis`, containing optimistic, realistic, and pessimistic outcomes for every revised strategy on version 4 runs. `viableStrategyIds` is retained for compatibility and identifies scenario coverage.
+- `scenarioAnalysis`, containing optimistic, realistic, and pessimistic outcomes for every revised strategy on version 4 and 5 runs. `viableStrategyIds` is retained for compatibility and identifies scenario coverage.
 
 Version 4 decision records include a server-generated `assessment` alongside `stages` and `report`. The assessment includes supplied facts, measurable and unmeasured requirements, the computed fixed-cash baseline when applicable, baseline and strategy checks, scenario reconciliations, findings, challenge mitigation status, and outstanding unknowns. Individual checks use `satisfied`, `violated`, `unknown`, or `not_applicable`. A satisfied strategy check means its recorded value meets the threshold at the matching unit and month. `noFullyCompliant` is true when there are hard constraints and no strategy has satisfied all of them. `recommendation.status` is `ready` or `conditional`, with blockers listed separately. The historical Judge `confidence.score` remains a subjective evidence rating.
+
+Version 5 adds `assessment.version`, `assessment.calculations`, and evidence labels on strategy and scenario estimates. A goal or limit used as a projection basis is labeled `source: "target"`. Only supported, comparable measurements count toward a check. Scenario claims that remain unstructured or conflict after one targeted repair are retained as findings, with affected checks marked unknown. Each strategy outcome includes assumptions and early warnings, which can explicitly record unknowns. The Devil’s Advocate stage accepts optional `calculations` entries with `operation` (`add`, `subtract`, `multiply`, or `divide`), two ordered numeric `operands`, a claimed `result`, and optional `unit`. The assessment shows the computed result and arithmetic status separately from the model's claim. Checking the operation does not verify the operands as observed facts.
+
+When a Simulator component has only an inadequate top-level `outcome`, the single semantic repair requests `{ "outcome": "…" }`. The application merges the field into the original component and revalidates the result. Other validation failures still use the full-response repair. Simulator validation diagnostics stay in local backend logs. They include the field, reason, and repair attempt, with a redacted excerpt limited to recognizable scenario-label words when applicable. The earlier failed version 5 benchmark did not retain the rejected response text.
 
 The workspace, map, report, and both export formats use the same assessment. Older saved decisions remain readable and fields unavailable in a legacy record are shown as unrecorded.
 
 ## Live event format
 
-The SSE endpoint sends default `message` events with an incrementing event ID. The JSON `type` is `started`, `stage`, `completed`, `failed`, or `cancelled`. A stage event includes `stage`, `status`, `label`, and, on completion, the validated actual `output` and the updated `assessment` for version 4 runs.
+The SSE endpoint sends default `message` events with an incrementing event ID. The JSON `type` is `started`, `stage`, `completed`, `failed`, or `cancelled`. A stage event includes `stage`, `status`, `label`, and, on completion, the validated actual `output` and the updated `assessment` for version 4 and 5 runs.
 
 While an agent response is being recovered, a `stage` event may include `retryAttempt` and a safe `retryReason` code. It never includes the raw model response or prompt.
 

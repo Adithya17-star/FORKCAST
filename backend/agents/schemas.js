@@ -19,6 +19,10 @@ const measurementFields = {
 const operator = { type: 'string', enum: ['>=', '>', '<=', '<', '='] };
 const measurement = object(measurementFields, ['month']);
 const projection = object({ ...measurementFields, basis: string(300) }, ['month']);
+const calculation = object({
+  operation: { type: 'string', enum: ['add', 'subtract', 'multiply', 'divide'] },
+  operands: array(quantity, 2, 2), result: quantity, unit: measurementFields.unit,
+}, ['unit']);
 const scenarioProjection = object({
   ...projection.properties,
   change: object({ delta: quantity, explanation: string(300, 12) }),
@@ -50,7 +54,8 @@ const commonStrategy = () => ({
 const challenge = object({
   strategyId, weakness: string(), failureCondition: string(), counterargument: string(), mitigation: string(),
   challengeId: string(50),
-}, ['challengeId']);
+  calculations: array(calculation, 0, 4),
+}, ['challengeId', 'calculations']);
 const challengeResolution = object({
   challengeId: string(50), disposition: { type: 'string', enum: ['accepted', 'rejected'] }, rationale: string(1600),
   mitigationStatus: { type: 'string', enum: ['resolved', 'partially_mitigated', 'unresolved', 'deferred'] },
@@ -215,14 +220,15 @@ export function revisionCriticismResponseSchema() {
 }
 
 /** A bounded Devil's Advocate challenge batch for exact strategy IDs. */
-export function devilsAdvocateChallengeSchemaForStrategyIds(strategyIds) {
+export function devilsAdvocateChallengeSchemaForStrategyIds(strategyIds, { includeCalculations = false } = {}) {
   validateDynamicIds(strategyIds, 'Devil’s Advocate challenge schema');
   const source = outputSchemas.devilsAdvocate.properties.challenges;
   const item = structuredClone(source.items);
   item.properties.strategyId.enum = [...strategyIds];
   // Challenge IDs are assigned deterministically when the validated segment is assembled.
   delete item.properties.challengeId;
-  item.required = Object.keys(item.properties);
+  if (!includeCalculations) delete item.properties.calculations;
+  item.required = item.required.filter((key) => key !== 'challengeId');
   return {
     type: 'object',
     properties: {
@@ -267,15 +273,24 @@ export function simulatorClassificationSchemaForStrategyIds(strategyIds) {
 }
 
 /** A single scenario whose outcomes are constrained to the classified viable IDs. */
-export function simulatorScenarioSchemaForType(viableStrategyIds, scenarioType) {
+export function simulatorScenarioSchemaForType(viableStrategyIds, scenarioType, { requireDetails = false } = {}) {
   validateDynamicIds(viableStrategyIds, 'Simulator scenario schema');
   if (!['optimistic', 'realistic', 'pessimistic'].includes(scenarioType)) throw new TypeError('Simulator scenario type is invalid.');
   const scenario = structuredClone(outputSchemas.simulator.properties.scenarios.items);
   scenario.properties.type.enum = [scenarioType];
   scenario.properties.strategyOutcomes.minItems = viableStrategyIds.length;
   scenario.properties.strategyOutcomes.maxItems = viableStrategyIds.length;
+  if (requireDetails) {
+    const details = scenario.properties.strategyOutcomes.items.properties;
+    details.assumptions.minItems = 1;
+    details.earlyWarnings.minItems = 1;
+  }
   scenario.properties.strategyOutcomes.items.properties.strategyId.enum = [...viableStrategyIds];
   return scenario;
+}
+
+export function simulatorOutcomeRepairSchema() {
+  return object({ outcome: structuredClone(scenario.properties.outcome) });
 }
 
 /** Judge selection and its required Analyst override explanation, when needed. */
