@@ -50,7 +50,29 @@ Decision request:
 }
 ```
 
-The required fields are `title` (up to 120 characters) and `question` (up to 5,000). Context, objectives, constraints, and alternatives are optional. List fields accept up to 12 strings of at most 500 characters.
+The required fields are `title` (up to 120 characters) and `question` (up to 5,000). Context, objectives, constraints, and alternatives are optional. Supply up to 12 constraints and six alternatives, each up to 500 characters.
+
+### Structured measurements
+
+The optional `measures` object accepts up to 12 supplied `facts` and 12 `requirements`. The same shape is accepted for `POST /api/decisions/:id/rerun`.
+
+```json
+{
+  "facts": [
+    { "metric": "decision_horizon", "unit": "months", "value": 6 },
+    { "metric": "starting_capital", "unit": "INR", "value": 1000000 },
+    { "metric": "monthly_fixed_expenses", "unit": "INR", "value": 120000 }
+  ],
+  "requirements": [
+    { "id": "cash_floor", "label": "Minimum ending reserve", "kind": "hard", "metric": "cash_reserve", "operator": ">=", "unit": "INR", "month": 6, "value": 200000 },
+    { "id": "revenue_target", "label": "Monthly revenue target", "kind": "objective", "metric": "monthly_revenue", "operator": ">=", "unit": "INR", "month": 6, "value": 200000 }
+  ]
+}
+```
+
+Metric keys and requirement IDs are lowercase identifiers. Fact metric, unit, and month combinations and requirement IDs must be unique. `value` is a finite number. `month` is optional and, when present, is an integer from 1 to 600. Units are case-sensitive and are never converted. Requirements support `>=`, `>`, `<=`, `<`, and `=`. Optional `scope` defaults to `strategy`, which checks projected values. Use `baseline` to check a supplied fact. Matching requires the same metric, unit, and month. For financial data, an explicitly stated decision horizon can anchor an `ending cash reserve` value. Unspecified or conflicting data remains unknown.
+
+The prose fields still work. The automatic extractor supports explicitly labeled startup capital, monthly fixed expenses, a horizon in months, minimum or maximum ending cash reserve, and a time-bound monthly revenue target written with an explicit currency. Plain-text constraints and objectives that cannot be evaluated are listed as unknown. Generic prose and ambiguous financial wording can be entered with `measures` for an exact check.
 
 ### Analysis integrity and report data
 
@@ -61,15 +83,17 @@ New completed reports include:
 - `originalStrategies`, `revisedStrategies`, and `strategyTracking` with stable original-to-revised IDs.
 - `comparativeScores`, calculated from the Analyst's scores and deterministically ranked by score.
 - `analystScoreReview`, including the Judge's selected strategy, exact score, top score leaders, and any override reason.
-- `challengeResolutions`, with each Devil's Advocate challenge marked accepted or rejected and its rationale.
+- `challengeResolutions`, with the disposition, rationale and any model-reported mitigation status or evidence for each challenge.
 - `agentDisagreements`, documenting earlier agent recommendations that differ from the Judge's selection.
-- `scenarioAnalysis`, containing optimistic, realistic, and pessimistic outcomes for each viable strategy, plus explicit exclusion reasons.
+- `scenarioAnalysis`, containing optimistic, realistic, and pessimistic outcomes for every revised strategy on version 4 runs. `viableStrategyIds` is retained for compatibility and identifies scenario coverage.
 
-The report and decision fork map read from this same completed report data. Older saved decisions remain readable and are not migrated; fields unavailable in a legacy record are shown as unrecorded.
+Version 4 decision records include a server-generated `assessment` alongside `stages` and `report`. The assessment includes supplied facts, measurable and unmeasured requirements, the computed fixed-cash baseline when applicable, baseline and strategy checks, scenario reconciliations, findings, challenge mitigation status, and outstanding unknowns. Individual checks use `satisfied`, `violated`, `unknown`, or `not_applicable`. A satisfied strategy check means its recorded value meets the threshold at the matching unit and month. `noFullyCompliant` is true when there are hard constraints and no strategy has satisfied all of them. `recommendation.status` is `ready` or `conditional`, with blockers listed separately. The historical Judge `confidence.score` remains a subjective evidence rating.
+
+The workspace, map, report, and both export formats use the same assessment. Older saved decisions remain readable and fields unavailable in a legacy record are shown as unrecorded.
 
 ## Live event format
 
-The SSE endpoint sends default `message` events with an incrementing event ID. The JSON `type` is `started`, `stage`, `completed`, `failed`, or `cancelled`. A stage event includes `stage`, `status`, `label`, and, on completion, the validated actual `output`.
+The SSE endpoint sends default `message` events with an incrementing event ID. The JSON `type` is `started`, `stage`, `completed`, `failed`, or `cancelled`. A stage event includes `stage`, `status`, `label`, and, on completion, the validated actual `output` and the updated `assessment` for version 4 runs.
 
 While an agent response is being recovered, a `stage` event may include `retryAttempt` and a safe `retryReason` code. It never includes the raw model response or prompt.
 

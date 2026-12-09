@@ -26,7 +26,7 @@ function validDecision(record) {
       !['running', 'completed', 'failed', 'cancelled', 'interrupted'].includes(record.status)) return false;
   if (!validateDecisionInput({
     title: record.title, question: record.question, context: record.context ?? '', objectives: record.objectives ?? '',
-    constraints: record.constraints ?? [], alternatives: record.alternatives ?? [],
+    constraints: record.constraints ?? [], alternatives: record.alternatives ?? [], measures: record.measures,
   }).ok) return false;
   if (record.stages !== undefined) {
     if (!isObject(record.stages) || Object.keys(record.stages).length > 6) return false;
@@ -37,7 +37,7 @@ function validDecision(record) {
       // placeholders. Keep those historical decisions readable while new live
       // outputs remain subject to strict placeholder validation in the workflow.
       if (stage.status === 'completed' && !validateAgentOutput(key, stage.output, {
-        allowPlaceholders: true, allowLegacyConfidencePercent: record.integrityVersion !== 3,
+        allowPlaceholders: record.integrityVersion !== 4, allowLegacyConfidencePercent: ![3, 4].includes(record.integrityVersion),
         allowKnownPersistedTitleCutoff: key === 'strategist',
       })) return false;
       if (stage.error !== undefined && !cleanString(stage.error, 2000)) return false;
@@ -45,7 +45,7 @@ function validDecision(record) {
     }
   }
   if (record.report !== undefined && record.report !== null && !validateAgentOutput('report', record.report, {
-    allowPlaceholders: true, allowLegacyConfidencePercent: record.integrityVersion !== 3,
+    allowPlaceholders: record.integrityVersion !== 4, allowLegacyConfidencePercent: ![3, 4].includes(record.integrityVersion),
   })) return false;
   // Older version-2 records may predate complete Devil's Advocate coverage checks.
   // Keep them readable while new live workflow outputs remain strictly validated.
@@ -140,17 +140,18 @@ export class JsonStore {
       updatedAt: new Date().toISOString(),
     };
 
-    // New version-3 completions must have valid, placeholder-free
+    // Current completions must have valid, placeholder-free
     // Judge and report outputs. Historical records remain readable.
     if (current.status !== 'completed' &&
         updated.status === 'completed' &&
-        updated.integrityVersion === 3) {
+        [3, 4].includes(updated.integrityVersion)) {
       if (!validateAgentOutput('judge', updated.stages?.judge?.output) ||
           !validateAgentOutput('report', updated.report)) {
         throw new Error(
           'Newly completed decisions must contain valid, placeholder-free Judge and report outputs.',
         );
       }
+      if (updated.integrityVersion === 4 && !validDecision(updated)) throw new Error('Completed decision assessment failed integrity validation.');
     }
 
     this.data.decisions[index] = updated;

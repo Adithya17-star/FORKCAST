@@ -9,10 +9,34 @@ const array = (items, minItems = 0, maxItems = 12) => ({ type: 'array', minItems
 const strategyId = string(50);
 const numberScore = { type: 'integer', minimum: 0, maximum: 100 };
 const confidenceScore = { type: 'number', minimum: 0, maximum: 1 };
+const metric = { ...string(48), pattern: '^[a-z][a-z0-9_]*$' };
+const quantity = { type: 'number', minimum: -1e12, maximum: 1e12 };
+const measurementFields = {
+  metric, value: quantity,
+  unit: { ...string(24), pattern: '^[A-Za-z%][A-Za-z0-9%/_-]*$' },
+  month: { type: 'integer', minimum: 1, maximum: 600 },
+};
+const operator = { type: 'string', enum: ['>=', '>', '<=', '<', '='] };
+const measurement = object(measurementFields, ['month']);
+const projection = object({ ...measurementFields, basis: string(300) }, ['month']);
+const scenarioProjection = object({
+  ...projection.properties,
+  change: object({ delta: quantity, explanation: string(300, 12) }),
+}, ['month', 'change']);
+export const decisionMeasuresSchema = object({
+  facts: array(measurement, 0, 12),
+  requirements: array(object({
+    ...measurementFields, id: metric, label: string(160), operator,
+    kind: { type: 'string', enum: ['hard', 'objective'] },
+    scope: { type: 'string', enum: ['strategy', 'baseline'] },
+  }, ['month', 'scope']), 0, 12),
+}, ['facts', 'requirements']);
+
 const strategy = {
   ...object({
     id: { ...strategyId, pattern: '^[a-zA-Z0-9_-]+$' },
     title: string(160), description: string(1200), rationale: string(1200), tradeoffs: stringList(),
+    projections: array(projection, 0, 8),
   }),
   required: ['id', 'title', 'description', 'rationale'],
 };
@@ -29,10 +53,13 @@ const challenge = object({
 }, ['challengeId']);
 const challengeResolution = object({
   challengeId: string(50), disposition: { type: 'string', enum: ['accepted', 'rejected'] }, rationale: string(1600),
-});
+  mitigationStatus: { type: 'string', enum: ['resolved', 'partially_mitigated', 'unresolved', 'deferred'] },
+  mitigationEvidence: string(400),
+}, ['mitigationStatus', 'mitigationEvidence']);
 const strategyOutcome = object({
   strategyId, outcome: string(1800), assumptions: stringList(), consequences: stringList(), earlyWarnings: stringList(),
-});
+  projections: array(scenarioProjection, 0, 8),
+}, ['projections']);
 const scenario = object({
   type: { type: 'string', enum: ['optimistic', 'realistic', 'pessimistic'] }, outcome: string(1800),
   assumptions: stringList(), consequences: stringList(), earlyWarnings: stringList(),
@@ -96,9 +123,8 @@ const reportProperties = {
   originalStrategies: strategies(), revisedStrategies: strategies(), comparativeScores: array(comparativeScore, 2, 6),
   strategyTracking,
   challengeResolutions: array(object({
-    challengeId: string(50), strategyId, disposition: { type: 'string', enum: ['accepted', 'rejected'] },
-    rationale: string(1600), challenge: string(), failureCondition: string(), mitigation: string(),
-  }), 1, 12),
+    ...challengeResolution.properties, strategyId, challenge: string(), failureCondition: string(), mitigation: string(),
+  }, ['mitigationStatus', 'mitigationEvidence']), 1, 12),
   scenarioAnalysis: simulatorSchema,
 };
 const reportOnlyFields = ['originalStrategies', 'revisedStrategies', 'comparativeScores', 'strategyTracking', 'challengeResolutions', 'scenarioAnalysis', 'research'];
@@ -109,9 +135,14 @@ export const outputSchemas = {
     evaluations: array(object({
       strategyId, strengths: stringList(), opportunities: stringList(), risks: stringList(),
       assumptions: stringList(), unknowns: stringList(), score: numberScore,
-    }), 2, 6),
+      projections: array(projection, 0, 8),
+    }, ['projections']), 2, 6),
     keyUnknowns: stringList(), comparisons: stringList(),
-  }),
+    numericalComparisons: array(object({
+      leftStrategyId: strategyId, rightStrategyId: strategyId, metric, operator,
+      unit: measurementFields.unit, month: measurementFields.month,
+    }, ['month']), 0, 12),
+  }, ['numericalComparisons']),
   devilsAdvocate: object({
     challenges: array(challenge, 1, 12),
     blindSpots: stringList(),
@@ -341,6 +372,7 @@ export function revisionChallengeResolutionSchemaForIds(challengeIds) {
         items: {
           type: 'object',
           properties: {
+            ...challengeResolution.properties,
             challengeId: { type: 'string', enum: [...challengeIds] },
             disposition: { type: 'string', enum: ['accepted', 'rejected'] },
             rationale: { type: 'string', minLength: 16, maxLength: 1600 },

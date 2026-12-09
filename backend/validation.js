@@ -1,4 +1,7 @@
-import { outputSchemas } from './agents/schemas.js';
+import { isDeepStrictEqual } from 'node:util';
+import { decisionMeasuresSchema, outputSchemas } from './agents/schemas.js';
+import { eligibleRecommendationIds, evaluateDecision, judgeComplianceIssues } from './decision-integrity.js';
+import { measureKey } from './decision-measures.js';
 
 const text = (value, max = 4000) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
 const list = (value, maxItems = 12, maxLength = 1000) => Array.isArray(value) && value.length <= maxItems && value.every((item) => text(item, maxLength));
@@ -18,6 +21,14 @@ export function validateDecisionInput(input) {
     const maxItems = field === 'alternatives' ? 6 : 12;
     if (input[field] !== undefined && (!Array.isArray(input[field]) || input[field].length > maxItems || !input[field].every((item) => text(item, 500)))) {
       errors.push(`${field} must be a list of up to ${maxItems} items, each 500 characters or fewer.`);
+    }
+  }
+  if (input.measures !== undefined) {
+    const measureIssues = schemaIssues(decisionMeasuresSchema, input.measures, 'measures');
+    errors.push(...measureIssues);
+    if (!measureIssues.length) {
+      if (duplicates((input.measures.facts ?? []).map(measureKey)).length) errors.push('measures.facts must contain each metric, unit and month only once.');
+      if (duplicates((input.measures.requirements ?? []).map((item) => item.id)).length) errors.push('measures.requirements must use unique IDs.');
     }
   }
   return { ok: errors.length === 0, errors };
@@ -49,9 +60,9 @@ function schemaIssues(schema, value, field = 'output') {
   const fail = (message) => issues.push(`${field} ${message}`);
   if (schema.type === 'object') {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return [`${field} must be an object`];
-    for (const key of schema.required ?? []) if (!(key in value)) issues.push(`${field}.${key} is required`);
+    for (const key of schema.required ?? []) if (!Object.hasOwn(value, key)) issues.push(`${field}.${key} is required`);
     for (const [key, item] of Object.entries(value)) {
-      if (!(key in schema.properties)) {
+      if (!Object.hasOwn(schema.properties, key)) {
         if (schema.additionalProperties === false) issues.push(`${field}.${key} is not an allowed field`);
         continue;
       }
@@ -79,7 +90,7 @@ function schemaIssues(schema, value, field = 'output') {
 
 function placeholderIssues(value, field = 'output', issues = []) {
   if (typeof value === 'string') {
-    const normalized = value.trim();
+    const normalized = value.replace(/\p{Cf}/gu, '').trim();
 
     const genericPlaceholder =
       /^(?:\.{3,}|…+|todo|tbd|placeholder|sample text)$/i.test(normalized);
@@ -91,8 +102,9 @@ function placeholderIssues(value, field = 'output', issues = []) {
     // Catch model-generated filler such as "sentence for Option_B".
     const templatePlaceholder =
       /^(?:sentence|assumption|consequence|early.?warning|outcome|rationale|description|reason)\s+for\s+(?:option|strategy)[_\s-]?[a-z0-9]+\b/i.test(normalized);
+    const emptyUnknown = /\.keyUnknowns\[\d+\]$/.test(field) && !/[\p{L}\p{N}]/u.test(normalized);
 
-    if (genericPlaceholder || schemaExample || templatePlaceholder) {
+    if (emptyUnknown || (!normalized && value.length > 0 && /\p{Cf}/u.test(value)) || genericPlaceholder || schemaExample || templatePlaceholder) {
       issues.push(`${field} is unresolved placeholder text; provide decision-specific content.`);
     }
   } else if (Array.isArray(value)) {
@@ -314,6 +326,23 @@ export function rankAnalystEvaluations(evaluations = []) {
   });
 }
 
+export function judgeAlternativeScoreIssues(alternatives, selectedId, analyst) {
+  const scores = new Map(analyst.evaluations.map(({ strategyId, score }) => [strategyId, score]));
+  const selectedScore = scores.get(selectedId);
+  const comparison = /(?:^|[.!?;]\s+)(?:the\s+)?(?:analyst(?:[’']s)?\s+)?score(?:\s*(?:of\s+|:\s*)?\(?\s*(\d{1,3})(?:\s*\/\s*100)?\s*\)?)?\s*(?:(?:is|was)\s+)?(?:(?:significantly|slightly|substantially)\s+)?(higher than|lower than|above|below|equal to|the same as)\s+(?:that of\s+)?(?:the\s+)?(?:recommended|selected|chosen)\s+(?:strategy|option|path)\b(?:[’']s\s+(\d{1,3})\s*\/\s*100)?/gi;
+  return alternatives.flatMap(({ strategyId, whyNot }, index) => {
+    const score = scores.get(strategyId);
+    if (score === undefined || selectedScore === undefined) return [];
+    const expected = score > selectedScore ? 'higher' : score < selectedScore ? 'lower' : 'equal';
+    const wrong = [...whyNot.trim().matchAll(comparison)].some(([, reported, direction, reportedSelected]) => {
+      const claimed = /higher|above/i.test(direction) ? 'higher' : /lower|below/i.test(direction) ? 'lower' : 'equal';
+      return claimed !== expected || (reported !== undefined && Number(reported) !== score) ||
+        (reportedSelected !== undefined && Number(reportedSelected) !== selectedScore);
+    });
+    return wrong ? [`output.alternatives[${index}].whyNot misstates the Analyst score comparison for ${strategyId}. Its score is ${score}/100, ${expected} ${expected === 'equal' ? 'to' : 'than'} the selected option's ${selectedScore}/100. Correct or omit the comparison.`] : [];
+  });
+}
+
 function scoreLeaderIds(analyst) {
   const max = Math.max(...analyst.evaluations.map((item) => item.score));
   return analyst.evaluations.filter((item) => item.score === max).map((item) => item.strategyId).sort();
@@ -513,7 +542,7 @@ export function workflowOutputIssues(stage, output, previous = {}, { allowLegacy
 /** Strict integrity checks for new records; legacy records remain readable without migration. */
 export function decisionIntegrityIssues(record, options = {}) {
   if (record.integrityVersion === undefined) return [];
-  if (![2, 3].includes(record.integrityVersion)) return ['Unsupported decision integrity version.'];
+  if (![2, 3, 4].includes(record.integrityVersion)) return ['Unsupported decision integrity version.'];
   const issues = [];
   const sequence = ['strategist', 'analyst', 'devilsAdvocate', 'revision', 'simulator', 'judge'];
   const outputs = {};
@@ -523,6 +552,14 @@ export function decisionIntegrityIssues(record, options = {}) {
     const crossIssues = workflowOutputIssues(stage, saved.output, outputs, options);
     if (crossIssues.length) issues.push(...crossIssues.map((issue) => `stages.${stage}: ${issue}`));
     outputs[stage] = saved.output;
+  }
+  if (record.integrityVersion === 4) {
+    const expected = evaluateDecision(record, outputs);
+    if (!isDeepStrictEqual(record.assessment, expected)) issues.push('Saved decision assessment must match the supplied inputs and validated stage outputs.');
+    if (outputs.simulator?.excludedStrategies?.length) issues.push('Phase 1 scenarios must cover all revised strategies.');
+    if (outputs.judge && (!eligibleRecommendationIds(expected).includes(outputs.judge.recommendedStrategyId) || judgeComplianceIssues(outputs.judge, expected, outputs.judge.recommendedStrategyId).length)) {
+      issues.push('Judge recommendation must respect the hard constraint assessment.');
+    }
   }
   if (record.stages?.revision?.status === 'completed') {
     const originalIds = idList(record.stages.strategist?.output?.strategies);
@@ -556,9 +593,13 @@ export function decisionIntegrityIssues(record, options = {}) {
     const reportResolutions = report?.challengeResolutions ?? [];
     if (!sameSet(reportResolutions.map((item) => item.challengeId), revisionResolutions.map((item) => item.challengeId)) || reportResolutions.some((item) => {
       const resolution = revisionResolutions.find((candidate) => candidate.challengeId === item.challengeId);
-      return !resolution || item.disposition !== resolution.disposition || item.rationale !== resolution.rationale;
+      return !resolution || item.disposition !== resolution.disposition || item.rationale !== resolution.rationale ||
+        item.mitigationStatus !== resolution.mitigationStatus || item.mitigationEvidence !== resolution.mitigationEvidence;
     })) issues.push('Completed report challenge decisions must match the revision stage.');
     if (record.report?.recommendedStrategyId !== record.stages?.judge?.output?.recommendedStrategyId) issues.push('Completed report recommendation must match the validated Judge output.');
+    if (record.integrityVersion === 4 && (!outputs.judge || Object.entries(outputs.judge).some(([key, value]) => !isDeepStrictEqual(report?.[key], value)))) {
+      issues.push('Completed report narrative and evidence rating must match the validated Judge output.');
+    }
   }
   return [...new Set(issues)].slice(0, 30);
 }

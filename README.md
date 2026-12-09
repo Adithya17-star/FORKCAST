@@ -11,8 +11,9 @@ Unlike a one-shot chat response, FORKCAST preserves each stage, validates struct
 - **Six-stage decision workflow:** Strategist, Analyst, Devil's Advocate, Strategist Revision, Simulator, and Judge/Orchestrator.
 - **Evidence-aware research:** optionally queries a local SearXNG instance, retrieves a bounded set of public pages, and supplies the resulting research leads to the agents. External material is treated as unverified evidence, not unquestioned fact.
 - **Comparable alternatives:** evaluates every proposed strategy, keeps original-to-revised strategy lineage, and validates rankings and references.
-- **Adversarial review:** records concrete weaknesses, failure conditions, mitigations, and explicit challenge resolutions.
-- **Scenario analysis:** generates optimistic, realistic, and pessimistic outcomes for each strategy classified as viable.
+- **Adversarial review:** records weaknesses and failure conditions, and tracks mitigation status independently from accepting or rejecting a challenge.
+- **Scenario analysis:** explores optimistic, realistic, and pessimistic outcomes for every revised option.
+- **Decision integrity:** checks hard constraints and objectives against comparable estimates, computes supported fixed-cost baselines, and surfaces unknowns and conflicts alongside the recommendation.
 - **Inspectable reports:** includes the recommendation, score review, agent disagreements, risks, assumptions, uncertainties, scenarios, and next actions.
 - **Local-first inference and storage:** runs models through Ollama and stores decision history on the user's device.
 - **Live workflow:** streams stage progress, supports cancellation and failed-stage retry, and allows reports to be exported as Markdown or printed to PDF.
@@ -55,9 +56,9 @@ Set `SEARXNG_BASE_URL` in `.env` if your instance uses a different address. Sear
 
 1. Open **Settings** and test the Ollama connection.
 2. Select an installed model and choose the reasoning detail.
-3. Select **New decision** and describe the decision, context, objectives, constraints, and alternatives.
+3. Select **New decision** and describe the decision, context, objectives, constraints, and alternatives. Use **Structured measurements** for thresholds and facts that need an exact metric, unit, and month.
 4. Follow the six live stages. You can cancel an active run; completed stage outputs remain saved.
-5. Review the decision fork map and final report, including research availability and source links.
+5. Review the decision fork map and final report. Check whether the suggested strategy is conditional, and review the violated or unknown requirements, evidence conflicts, and remaining mitigations.
 6. Export the report as Markdown or use **Print / Save PDF**.
 7. Reopen, search, filter, edit, rerun, or delete saved decisions in **Decision history**.
 
@@ -77,6 +78,13 @@ npm test
 ```
 
 The automated suite uses a fake inference client and covers validation, persistence and recovery, orchestration, agent handoffs, retries, cancellation, research handling, and API routes. A real end-to-end run with Ollama and (optionally) SearXNG is still needed to validate the installed model and local environment.
+
+### Manually verify decision integrity
+
+1. Run `npm run dev` and confirm **Settings → Test connection** succeeds with `qwen3:4b`.
+2. Create a fictional startup decision with these context lines: `Starting capital: INR 1,000,000`, `Monthly fixed operating expenses: INR 120,000`, and `Decision horizon: six months`. Put `Minimum ending cash reserve: INR 200,000` and `No additional debt or external funding` on separate constraint lines. Set the objective to `Target monthly revenue by month six: INR 200,000` and enter the AI product, consulting, and hybrid alternatives.
+3. After the Strategist stage, open **Agent workspace** and find **Decision integrity**. Confirm the six-month fixed expenses are INR 720,000, remaining capital is INR 280,000, additional spending capacity is INR 80,000, and month-three remaining capital is INR 640,000. These results come from the inputs and the stated baseline assumptions. Model estimates can vary between runs.
+4. Compare the assessment in **Decision fork map**, **Final report**, the Markdown export, and **Print / Save PDF**. Verify that unknown funding compliance stays visible, that all revised paths have three scenario outcomes, and that any conditional recommendation includes its outstanding checks. Reopen an older decision from history and confirm its original report is readable.
 
 ## Architecture and data
 

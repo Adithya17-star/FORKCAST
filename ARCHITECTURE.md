@@ -26,7 +26,7 @@ The client uses Vite's development proxy in `npm run dev`. In production, Expres
 2. **Analyst** compares each option and lists risks, assumptions, and unknowns.
 3. **Devil's Advocate** challenges the options and assumptions.
 4. **Strategist Revision** revises every original option in light of the challenge.
-5. **Simulator** classifies viable options and describes optimistic, realistic, and pessimistic outcomes for each viable option.
+5. **Simulator** explores optimistic, realistic, and pessimistic outcomes for each revised option. Scenario coverage carries no feasibility guarantee.
 6. **Judge/Orchestrator** independently weighs the evidence and creates the final report.
 
 The workflow passes bounded research context to agents as untrusted source material. Prompts require agents to distinguish supplied facts, external source claims, assumptions, and predictions. If research is unavailable, the report records that state rather than inventing sources.
@@ -43,7 +43,9 @@ The workflow passes bounded research context to agents as untrusted source mater
 ## Backend modules
 
 - `backend/server.js`: Express routes, request limits, static production serving, and local startup.
-- `backend/validation.js`: user input, settings, and per-agent result checks.
+- `backend/validation.js`: user input, settings, per-agent result checks, and saved assessment consistency.
+- `backend/decision-measures.js`: structured measurement intake, bounded financial text extraction, and pure fixed-cost calculations.
+- `backend/decision-integrity.js`: requirement evaluation, findings across stages, verified mitigation status, and recommendation readiness.
 - `backend/ollama.js`: Ollama model discovery, connection test, bounded requests, cancellation, timeout, and JSON parsing.
 - `backend/research.js`: SearXNG search, URL checks, bounded page retrieval, and graceful unavailable state.
 - `backend/agents/definitions.js`: specialist role descriptions and shared prompt framing.
@@ -55,9 +57,18 @@ The workflow passes bounded research context to agents as untrusted source mater
 
 The versioned store contains safe UI settings and decision records. A decision retains user inputs, research metadata, per-stage status and output, timestamps, terminal state, error information, and the final report. Updates write a temporary file in the store directory and rename it over the store. On startup, a previously running record is marked interrupted because its in-memory inference job cannot continue after process exit.
 
+## Decision integrity
+
+- Each measurement is scoped to a metric, unit, and optional month. Hard constraints and objectives use the same comparison engine with distinct consequences. Strategy estimates are checked against strategy-scoped requirements. Baseline-scoped requirements use supplied facts and are marked not applicable in individual strategy rows.
+- The fixed-cash calculation uses supplied capital, matching-currency monthly fixed expenses, and the decision horizon. It computes fixed costs and capital remaining at the midpoint and end, plus the ending spending capacity if a minimum reserve is available. Its assumptions are zero revenue and zero additional expenditure. Missing values stay unknown.
+- Scenario differences for matching projections require a stated assumption and a numeric change that reconciles the two values. Unsupported quantitative claims remain visible as findings alongside the generated text. The validator checks structured comparisons and a limited set of direct financial comparisons in prose.
+- Challenge acceptance and verified mitigation use separate fields. Proposed mitigation remains open. The fixed-expense calculation can verify a rebuttal to a claim specifically attributed to fixed expenses alone. Other claims of completed mitigation remain unverified without independent evidence.
+- When a strategy satisfies all recorded hard constraints, the Judge selects from that set. Otherwise, it can select a conditional path. Analyst rank stays independent of compliance. Direct Analyst score comparisons in the Judge’s alternative explanations are checked against the recorded scores. Violations, unmeasured hard constraints, evidence conflicts, and open challenges affect readiness. The preserved model rating is subjective.
+- New decisions and full reruns use integrity version 4. The pipeline recomputes the server-owned `assessment` from validated stage outputs and publishes it with live stage events. Store validation checks it against the canonical inputs and outputs. Legacy reports remain readable, and legacy failed-stage retries preserve their analysis version.
+
 ## Frontend
 
-The React client provides the command center, decision form, SSE-backed live workspace, data-derived fork map, final report, history, and settings. Reports expose source links and research status when available. The browser never receives server environment variables.
+The React client provides the command center, decision form, SSE-backed live workspace, data-derived fork map, final report, history, and settings. The workspace, map, final report, browser print layout, and Markdown export format the same assessment. Reports expose source links and research status when available. The browser never receives server environment variables.
 
 ## Trust boundaries and limitations
 

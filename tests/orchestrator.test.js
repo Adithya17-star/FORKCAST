@@ -7,7 +7,7 @@ import { JsonStore } from '../backend/store.js';
 import { assembleDevilsAdvocateOutput, assembleJudgeOutput, assembleRevisionOutput, assembleSimulatorOutput, DecisionOrchestrator, devilsAdvocateSegmentBudget, normalizeJudgeScoreReview, stageOutputBudget } from '../backend/orchestrator.js';
 import { devilsAdvocateChallengeSchemaForStrategyIds, devilsAdvocateMetadataSchema, judgeConfidenceReasonsSchema, judgeSchemaForStrategyIds, judgeSummarySchema, outputSchemas, revisionChallengeResolutionSchemaForIds, revisionEvidenceMetadataSchema, revisionRecommendationMetadataSchemaForStrategyIds, revisionStrategySchemaForId } from '../backend/agents/schemas.js';
 import { OllamaClient, OllamaError } from '../backend/ollama.js';
-import { agentOutputIssues, validateAgentOutput, workflowOutputIssues } from '../backend/validation.js';
+import { agentOutputIssues, judgeAlternativeScoreIssues, validateAgentOutput, workflowOutputIssues } from '../backend/validation.js';
 
 const strategies = [
   { id: 'option-a', title: 'Take the gradual path', description: `${'Preserve this detail in the strategy handoff. '.repeat(7)}EXACT-STRATEGY-TAIL`, rationale: 'Limits downside while testing the fit.', tradeoffs: ['Takes longer'] },
@@ -556,22 +556,19 @@ test('Simulator assembly rejects incomplete or invalid classifications and wrong
   assert.throws(() => assembleSimulatorOutput(ids, valid, scenarios.slice(0, 2)), /exactly three scenarios/);
 });
 
-test('Simulator classifies each revised strategy once and generates only viable outcomes per scenario', async (t) => {
+test('Simulator repairs an uncertainty-based exclusion and covers every revised strategy in each scenario', async (t) => {
   const store = await createStore(t);
   const calls = [];
   const values = structuredClone(outputs);
-  values[4] = {
-    ...values[4],
+  const excluded = {
+    ...simulatorClassificationOutput(),
     viableStrategyIds: ['option-a'],
     excludedStrategies: [{ strategyId: 'option-b', reason: 'This option has weak evidence and materially higher execution risk.' }],
     strongestOption: 'option-a',
-    scenarios: values[4].scenarios.map((scenario) => ({
-      ...scenario,
-      strategyOutcomes: scenario.strategyOutcomes.filter((outcome) => outcome.strategyId === 'option-a'),
-    })),
   };
   const ollama = { chatJSON: async (prompt, options) => {
     calls.push({ prompt, ...options });
+    if (options.phase === 'simulator-classification-initial') return excluded;
     return outputForStage(options, values);
   } };
   const orchestrator = new DecisionOrchestrator({ store, ollama });
@@ -581,23 +578,23 @@ test('Simulator classifies each revised strategy once and generates only viable 
 
   assert.equal(saved.status, 'completed', saved.error);
   const simulation = saved.stages.simulator.output;
-  assert.deepEqual(simulation.viableStrategyIds, ['option-a']);
-  assert.deepEqual(simulation.excludedStrategies.map((item) => item.strategyId), ['option-b']);
-  assert.equal(simulation.excludedStrategies[0].reason.length >= 20, true);
+  assert.deepEqual(simulation.viableStrategyIds, ['option-a', 'option-b']);
+  assert.deepEqual(simulation.excludedStrategies, []);
   assert.equal(simulation.strongestOption, 'option-a');
   assert.deepEqual(simulation.scenarios.map((item) => item.type), ['optimistic', 'realistic', 'pessimistic']);
-  for (const scenario of simulation.scenarios) assert.deepEqual(scenario.strategyOutcomes.map((item) => item.strategyId), ['option-a']);
+  for (const scenario of simulation.scenarios) assert.deepEqual(scenario.strategyOutcomes.map((item) => item.strategyId), ['option-a', 'option-b']);
   assert.equal(validateAgentOutput('simulator', simulation), true);
   const simulatorCalls = calls.filter((call) => call.stage === 'simulator');
   assert.deepEqual(simulatorCalls.map((call) => call.phase), [
-    'simulator-classification-initial', 'simulator-optimistic-initial',
+    'simulator-classification-initial', 'simulator-classification-semantic-repair', 'simulator-optimistic-initial',
     'simulator-realistic-initial', 'simulator-pessimistic-initial',
   ]);
   assert.deepEqual(simulatorCalls[0].schema.properties.viableStrategyIds.items.enum, ['option-a', 'option-b']);
-  for (const call of simulatorCalls.slice(1)) {
-    assert.deepEqual(call.schema.properties.strategyOutcomes.items.properties.strategyId.enum, ['option-a']);
-    assert.equal(call.schema.properties.strategyOutcomes.minItems, 1);
-    assert.equal(call.schema.properties.strategyOutcomes.maxItems, 1);
+  assert.equal(simulatorCalls[0].schema.properties.excludedStrategies.maxItems, 0);
+  for (const call of simulatorCalls.slice(2)) {
+    assert.deepEqual(call.schema.properties.strategyOutcomes.items.properties.strategyId.enum, ['option-a', 'option-b']);
+    assert.equal(call.schema.properties.strategyOutcomes.minItems, 2);
+    assert.equal(call.schema.properties.strategyOutcomes.maxItems, 2);
   }
   assert.ok(simulatorCalls.every((call) => call.numPredict < 1250));
   assert.equal(saved.report.scenarioAnalysis.scenarios.length, 3);
@@ -613,18 +610,13 @@ test('invalid Simulator components are repaired then rejected without persisting
       laterPhases: ['simulator-optimistic-initial'],
     },
     {
-      name: 'excluded strategy outcome',
+      name: 'unknown strategy outcome',
       phase: 'simulator-optimistic',
-      classification: {
-        ...simulatorClassificationOutput(),
-        viableStrategyIds: ['option-a'],
-        excludedStrategies: [{ strategyId: 'option-b', reason: 'This strategy has insufficient evidence and a higher implementation risk.' }],
-        strongestOption: 'option-a',
-      },
       invalid: () => ({ ...simulatorScenarioOutput('optimistic'), strategyOutcomes: [
-        { ...simulatorScenarioOutput('optimistic').strategyOutcomes[0], strategyId: 'option-b' },
+        { ...simulatorScenarioOutput('optimistic').strategyOutcomes[0], strategyId: 'unknown-id' },
+        simulatorScenarioOutput('optimistic').strategyOutcomes[1],
       ] }),
-      expected: /strategyId must be one of: option-a/,
+      expected: /strategyId must be one of: option-a, option-b/,
       laterPhases: ['simulator-realistic-initial', 'simulator-pessimistic-initial'],
     },
   ];
@@ -633,7 +625,6 @@ test('invalid Simulator components are repaired then rejected without persisting
     const phases = [];
     const ollama = { chatJSON: async (_prompt, options) => {
       phases.push(options.phase);
-      if (options.stage === 'simulator' && options.phase.startsWith('simulator-classification') && scenario.classification) return scenario.classification;
       if (options.stage === 'simulator' && options.phase.startsWith(scenario.phase)) return scenario.invalid();
       return outputForStage(options);
     } };
@@ -650,6 +641,78 @@ test('invalid Simulator components are repaired then rejected without persisting
     assert.ok(scenario.laterPhases.every((phase) => !phases.includes(phase)));
     assert.match(saved.error, scenario.expected);
   }
+});
+
+test('Judge repairs selection of an option that fails a hard constraint and persists the assessment', async (t) => {
+  const store = await createStore(t);
+  const values = structuredClone(outputs);
+  for (const stage of [values[0], values[3]]) {
+    stage.strategies.forEach((strategy, index) => {
+      strategy.projections = [{ metric: 'delivery', unit: 'days', value: 12 - index * 4, month: 1, basis: 'Time estimate based on the plan steps.' }];
+    });
+  }
+  values[5].recommendedStrategyId = 'option-b';
+  values[5].alternatives = [{ strategyId: 'option-a', whyNot: 'Its expected delivery falls beyond the limit.' }];
+  values[5].analystScoreReview.overrideReason = 'The lower-scoring path meets the delivery constraint under its stated assumptions.';
+  values[5].agentDisagreements = ['strategist', 'analyst', 'revision', 'simulator'].map((stage) => ({
+    stage, preferredStrategyIds: ['option-a'], resolution: 'The other option has a stronger fit but misses the deadline.',
+  }));
+  const calls = [];
+  const ollama = { chatJSON: async (prompt, options) => {
+    calls.push({ prompt, ...options });
+    if (options.phase === 'judge-selection-initial') return judgeSelectionOutput(outputs[5]);
+    return outputForStage(options, values);
+  } };
+  const orchestrator = new DecisionOrchestrator({ store, ollama });
+  const record = await orchestrator.start({ title: 'Delivery decision', question: 'Which plan can deliver on time?', measures: {
+    requirements: [{ id: 'delivery_limit', label: 'Delivery deadline', kind: 'hard', metric: 'delivery', unit: 'days', operator: '<=', value: 10, month: 1 }],
+  } });
+  await waitFor(orchestrator.jobs.get(record.id));
+  const saved = await store.getDecision(record.id);
+  assert.equal(saved.status, 'completed', saved.error);
+  assert.equal(saved.report.recommendedStrategyId, 'option-b');
+  assert.equal(saved.report.comparativeScores[0].strategyId, 'option-a');
+  assert.equal(saved.assessment.strategies[0].compliance, 'violated');
+  assert.equal(saved.assessment.strategies[1].compliance, 'satisfied');
+  assert.equal(saved.assessment.recommendation.status, 'conditional');
+  const selectionCalls = calls.filter(({ phase }) => phase.startsWith('judge-selection-'));
+  assert.deepEqual(selectionCalls.map(({ phase }) => phase), ['judge-selection-initial', 'judge-selection-semantic-repair']);
+  assert.deepEqual(selectionCalls[0].schema.properties.recommendedStrategyId.enum, ['option-b']);
+  const scenarioCalls = calls.filter(({ phase }) => /^simulator-(optimistic|realistic|pessimistic)-initial$/.test(phase));
+  assert.equal(scenarioCalls.length, 3);
+  assert.ok(scenarioCalls.every(({ numPredict }) => numPredict === 800));
+  const reloaded = await new JsonStore(store.directory).init();
+  assert.deepEqual((await reloaded.getDecision(record.id)).assessment, saved.assessment);
+});
+
+test('Judge repairs a reversed Analyst score comparison in an alternative explanation', async (t) => {
+  const store = await createStore(t);
+  const values = structuredClone(outputs);
+  values[1].evaluations[0].score = 85;
+  values[1].evaluations[1].score = 75;
+  const corrected = 'Analyst score (75) was lower than the recommended strategy score. This option commits before open questions are resolved.';
+  const calls = [];
+  const ollama = { chatJSON: async (prompt, options) => {
+    if (options.phase.startsWith('judge-alternatives-')) {
+      calls.push({ phase: options.phase, prompt });
+      const whyNot = options.phase.endsWith('-initial') ? corrected.replace('lower', 'higher') : corrected;
+      return { alternatives: [{ strategyId: 'option-b', whyNot }] };
+    }
+    return outputForStage(options, values);
+  } };
+  const orchestrator = new DecisionOrchestrator({ store, ollama });
+  const record = await orchestrator.start({ title: 'Judge evidence comparison', question: 'Which option best preserves flexibility?' });
+  await waitFor(orchestrator.jobs.get(record.id));
+  const saved = await store.getDecision(record.id);
+  assert.equal(saved.status, 'completed', saved.error);
+  assert.deepEqual(calls.map((item) => item.phase), ['judge-alternatives-initial', 'judge-alternatives-semantic-repair']);
+  assert.match(calls[1].prompt, /75\/100, lower than the selected option's 85\/100/);
+  assert.equal(saved.report.alternatives[0].whyNot, corrected);
+  const explicitScore = "Analyst score of 75/100 is lower than the selected strategy's 85/100.";
+  const compare = (whyNot) => judgeAlternativeScoreIssues([{ strategyId: 'option-b', whyNot }], 'option-a', values[1]);
+  assert.deepEqual(compare(explicitScore), []);
+  assert.equal(compare(explicitScore.replace('lower', 'higher')).length, 1);
+  assert.equal(compare(explicitScore.replace('85', '90')).length, 1);
 });
 
 test('Judge assembly preserves all required fields and derives score review from Analyst data', () => {

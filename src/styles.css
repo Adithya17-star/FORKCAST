@@ -117,6 +117,38 @@ a { color: inherit; }
 .scenario-scope { grid-column: 1 / -1; padding: 7px; border: 1px dashed #283b31; border-radius: 4px; color: #7e9087; background: #101713; font-size: 7px; line-height: 1.5; }.scenario-scope b { color: #a7cbb3; font-weight: 500; }
 .uncertainty-grid > div > p { margin: 7px 0 0; color: #9eada5; font-size: 8px; line-height: 1.6; }.uncertainty-grid > div > small { display: block; margin-top: 6px; color: #6f8077; font-size: 7px; line-height: 1.5; }
 .agent-note { display: block; margin-top: 6px; color: #c7b57d; font-size: 8px; line-height: 1.5; }
+.agent-output { overflow-wrap: anywhere; }
+.scenario-mini-list p { display: block; margin: 3px 0; }
+.integrity-section { margin: 12px 0; padding: 12px; border: 1px solid #30463a; border-radius: 6px; background: #101a15; color: #bdcdc3; font-size: 11px; line-height: 1.55; }
+.live-layout > .integrity-section, .live-layout > .integrity-unrecorded { grid-column: 1 / -1; }
+.integrity-section h3 { margin: 0 0 8px; color: #d6ebde; font: 600 14px var(--display); }
+.integrity-section h4, .measure-fields h4 { margin: 0 0 5px; color: #c7ded1; font: 600 11px var(--display); }
+.integrity-group { margin-top: 10px; padding-top: 9px; border-top: 1px solid #283c31; }
+.integrity-section p, .strategy-integrity p { margin: 4px 0; }
+.integrity-list { margin: 4px 0; padding-left: 17px; overflow-wrap: anywhere; }
+.integrity-list > li { margin: 4px 0; }
+.integrity-readiness { color: #b6d8c3; }
+.integrity-alert, [data-status="violated"], [data-status="unresolved"] { color: #e6a49b; }
+[data-status="unknown"], [data-status="partially_mitigated"], [data-status="deferred"] { color: #deca92; }
+.integrity-unrecorded { color: #a0b0a7; font-size: 10px; }
+.fork-map-wrap > .integrity-list, .strategy-integrity { font-size: 10px; line-height: 1.5; color: #b9cbc0; }
+.branch-option > .strategy-integrity { padding: 7px 0; border-top: 1px solid #24312c; }
+.fork-branch.conditional .branch-option { border-color: #695637; }
+.fork-branch.conditional .tree-node-tag, .fork-branch.conditional .recommend-badge { color: #ddc487; }
+.scenario-integrity { padding-top: 5px; }
+.scenario-integrity > b { text-transform: capitalize; }
+.scenario-card p { display: block; overflow-wrap: anywhere; }
+.measure-fields { margin-top: 13px; padding: 10px; border: 1px solid #293b31; border-radius: 5px; font-size: 10px; color: #a4b5ac; }
+.measure-fields summary { cursor: pointer; color: #c5dccf; font-weight: 600; }
+.measure-fields section { margin-top: 10px; }
+.measure-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); gap: 7px; margin: 7px 0; }
+.measure-row label { min-width: 0; }
+.measure-row .text-input { width: 100%; margin-top: 2px; }
+@media print {
+  .integrity-section { font-size: 9pt; }
+  .integrity-group h4 { break-after: avoid; }
+  .integrity-list > li { break-inside: avoid; }
+}
 .map-score { margin: 8px 0; padding: 7px 8px; border: 1px solid #263a30; border-radius: 4px; color: #7f988a; background: #0c1411; font: 7px var(--mono); letter-spacing: .04em; }.map-score b { margin-left: 4px; color: #a5d9b5; font-weight: 600; }
 .comparison-list,.resolution-list { display: flex; flex-direction: column; gap: 7px; }.comparison-row,.resolution-list > div,.analyst-review,.excluded-list { padding: 9px; border: 1px solid #26332e; border-radius: 4px; background: #0b1210; }.comparison-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }.comparison-head b,.resolution-list b,.analyst-review b,.excluded-list > b { color: #b9cbc0; font-size: 9px; }.comparison-head span { color: #87b99a; font: 7px var(--mono); white-space: nowrap; }.comparison-row p,.resolution-list p,.analyst-review p,.excluded-list p { margin: 6px 0 0; color: #879890; font-size: 8px; line-height: 1.55; }.comparison-row p small { margin-right: 4px; color: #718d7d; font: 7px var(--mono); }.analyst-review { margin-top: 8px; border-color: #30463a; }.resolution-status.accepted { color: #94d6a6; }.resolution-status.rejected { color: #ddb18c; }.scenario-outcome { padding-top: 7px; margin-top: 7px; border-top: 1px solid #293831; }.scenario-outcome > b { display: block; color: #b8c9c0; font-size: 8px; }.excluded-list { margin-top: 8px; }.excluded-list .muted { color: #73857c; }
 

@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, AGENT_META, PIPELINE, analysisViewData, confidencePercent, formatDate, strategyName, downloadReport, encode } from './api.js';
+import DecisionAssessment, { AssessmentList, StrategyAssessment } from './DecisionAssessment.jsx';
+import DecisionMeasuresFields, { serializeMeasures } from './DecisionMeasuresFields.jsx';
+import { visibleAgentItems } from './decision-assessment.js';
 import './styles.css';
 
 const EXAMPLES = [
@@ -96,6 +99,7 @@ function App() {
             next.currentStage = event.status === 'thinking' ? event.stage : next.currentStage;
             next.stages ??= {};
             next.stages[event.stage] = { status: event.status, output: event.output ?? next.stages[event.stage]?.output ?? null, error: event.error ?? null, ...(event.status === 'thinking' ? { startedAt: event.at } : { completedAt: event.at }) };
+            if (event.assessment) next.assessment = event.assessment;
             if (event.status === 'completed') next.currentStage = null;
           }
           if (event.type === 'completed') { next.status = 'completed'; next.report = event.report; next.currentStage = null; next.completedAt = event.at; }
@@ -254,6 +258,14 @@ function DecisionCard({ item, onClick }) {
   return <button className="decision-card" onClick={onClick}><div className="decision-card-top"><span className={`pill-status ${item.status}`}>{item.status === 'running' && <i></i>}{item.status}</span><span>{formatDate(item.createdAt)}</span></div><h3>{item.title}</h3><p>{item.executiveSummary || item.error || item.question}</p><div className="decision-card-foot"><span>{item.status === 'completed' ? 'OPEN REPORT' : item.status === 'running' ? 'VIEW LIVE ANALYSIS' : 'VIEW ANALYSIS'}</span><b>↗</b></div></button>;
 }
 
+function initialDecisionForm(record) {
+  return {
+    title: record?.title ?? '', question: record?.question ?? '', context: record?.context ?? '', objectives: record?.objectives ?? '',
+    constraints: (record?.constraints ?? []).join('\n'), alternatives: (record?.alternatives ?? []).join('\n'),
+    measures: { facts: record?.measures?.facts ?? [], requirements: record?.measures?.requirements ?? [] },
+  };
+}
+
 function DecisionWorkspace({
   onSubmit,
   loading,
@@ -263,31 +275,21 @@ function DecisionWorkspace({
   editing = false,
   onCancel,
 }) {
-  const [form, setForm] = useState(() => ({
-    title: initialRecord?.title ?? '',
-    question: initialRecord?.question ?? '',
-    context: initialRecord?.context ?? '',
-    objectives: initialRecord?.objectives ?? '',
-    constraints: (initialRecord?.constraints ?? []).join('\n'),
-    alternatives: (initialRecord?.alternatives ?? []).join('\n'),
-  }));
+  const [form, setForm] = useState(() => initialDecisionForm(initialRecord));
 
   useEffect(() => {
-    setForm({
-      title: initialRecord?.title ?? '',
-      question: initialRecord?.question ?? '',
-      context: initialRecord?.context ?? '',
-      objectives: initialRecord?.objectives ?? '',
-      constraints: (initialRecord?.constraints ?? []).join('\n'),
-      alternatives: (initialRecord?.alternatives ?? []).join('\n'),
-    });
+    setForm(initialDecisionForm(initialRecord));
   }, [initialRecord]);
 
   const set = (key, value) =>
     setForm((current) => ({ ...current, [key]: value }));
   function submit(event) {
     event.preventDefault();
-    onSubmit({ title: form.title.trim(), question: form.question.trim(), context: form.context.trim(), objectives: form.objectives.trim(), constraints: form.constraints.split('\n').map((x) => x.trim()).filter(Boolean), alternatives: form.alternatives.split('\n').map((x) => x.trim()).filter(Boolean) });
+    onSubmit({
+      title: form.title.trim(), question: form.question.trim(), context: form.context.trim(), objectives: form.objectives.trim(),
+      constraints: form.constraints.split('\n').map((x) => x.trim()).filter(Boolean), alternatives: form.alternatives.split('\n').map((x) => x.trim()).filter(Boolean),
+      measures: serializeMeasures(form.measures),
+    });
   }
   return <>
     <PageHeading
@@ -307,6 +309,7 @@ function DecisionWorkspace({
         <label className="field-label" htmlFor="context">CONTEXT <span>Optional</span></label><textarea id="context" className="text-area" maxLength="8000" placeholder="Relevant background, people involved, timing, or what you have already considered…" value={form.context} onChange={(e) => set('context', e.target.value)} />
         <label className="field-label" htmlFor="objectives">WHAT DOES A GOOD OUTCOME LOOK LIKE? <span>Optional</span></label><textarea id="objectives" className="text-area short-area" maxLength="4000" placeholder="Your priorities, success criteria, or non-negotiables…" value={form.objectives} onChange={(e) => set('objectives', e.target.value)} />
         <div className="two-fields"><div><label className="field-label" htmlFor="constraints">CONSTRAINTS <span>One per line</span></label><textarea id="constraints" className="text-area short-area" placeholder={'Budget cap\nTime limit\nLocation'} value={form.constraints} onChange={(e) => set('constraints', e.target.value)} /></div><div><label className="field-label" htmlFor="alternatives">OPTIONS YOU HAVE IN MIND <span>One per line</span></label><textarea id="alternatives" className="text-area short-area" placeholder={'Stay where I am\nMake a change gradually'} value={form.alternatives} onChange={(e) => set('alternatives', e.target.value)} /></div></div>
+        <DecisionMeasuresFields measures={form.measures} onChange={(measures) => set('measures', measures)} />
         <div className="form-submit">
           <div>
             <span className="secure-mark">⌑</span>
@@ -400,6 +403,7 @@ function AnalysisWorkspace({ record, tab, setTab, feed, onCancel, onRetry, retry
 }
 
 function LiveView({ record, feed }) {
+  const { assessment } = analysisViewData(record);
   const agentStageKeys = { strategist: ['strategist', 'revision'], analyst: ['analyst'], devilsAdvocate: ['devilsAdvocate'], simulator: ['simulator'], judge: ['judge'] };
   return <div className="live-layout"><div className="agent-panels">{AGENT_META.map((agent) => {
     const keys = agentStageKeys[agent.key];
@@ -407,31 +411,36 @@ function LiveView({ record, feed }) {
     const active = stages.find(([, stage]) => stage.status === 'thinking');
     const latest = [...stages].reverse().find(([, stage]) => stage.output || stage.error);
     const status = active?.[1].status ?? (stages.some(([, stage]) => stage.status === 'failed') ? 'failed' : stages.some(([, stage]) => stage.status === 'cancelled') ? 'cancelled' : stages.length && stages.every(([, stage]) => stage.status === 'completed') ? 'completed' : 'waiting');
-    return <div className={`agent-panel ${status}`} key={agent.key}><div className="agent-panel-head"><div className={`agent-avatar ${agent.tone}`}>{agent.mark}</div><div><span>{agent.tag}</span><b>{agent.name}</b></div><span className={`agent-status ${status}`}>{status === 'thinking' && <i></i>}{status}</span></div>{stages.map(([key, stage]) => <div className="stage-chip" key={key}><span>{key === 'revision' ? 'REVISION PASS' : key.toUpperCase()}</span><b className={stage.status}>{stage.status}</b></div>)}{latest?.[1].error && <p className="agent-error">{latest[1].error}</p>}{latest?.[1].output && <AgentOutput record={record} agentKey={agent.key} stages={stages} />}{!stages.length && <div className="agent-wait">Output appears here when this agent runs.</div>}</div>;
-  })}</div><div className="execution-log"><div className="log-head"><div><span className="eyebrow">EXECUTION LOG</span><b>Agent sequence</b></div><span>{record.status === 'running' ? <><i className="live-pulse"></i> LIVE</> : record.status.toUpperCase()}</span></div><div className="log-list">{PIPELINE.map(([key, label], index) => { const stage = record.stages?.[key]; return <div className={`log-row ${stage?.status ?? 'waiting'}`} key={key}><span className="log-index">{String(index + 1).padStart(2, '0')}</span><div className="log-detail"><b>{label}</b><small>{stage?.completedAt ? formatDate(stage.completedAt) : stage?.startedAt ? 'Currently running' : 'Awaiting previous stage'}</small></div><span className="log-state">{stage?.status === 'completed' ? '✓' : stage?.status === 'thinking' ? <i className="tiny-spinner"></i> : stage?.status === 'failed' ? '!' : '·'}</span></div>; })}</div>{record.error && <div className="error-callout"><b>Analysis stopped</b><p>{record.error}</p><small>Completed stages and their outputs remain in local history.</small></div>}</div></div>;
+    return <div className={`agent-panel ${status}`} key={agent.key}><div className="agent-panel-head"><div className={`agent-avatar ${agent.tone}`}>{agent.mark}</div><div><span>{agent.tag}</span><b>{agent.name}</b></div><span className={`agent-status ${status}`}>{status === 'thinking' && <i></i>}{status}</span></div>{stages.map(([key, stage]) => <div className="stage-chip" key={key}><span>{key === 'revision' ? 'REVISION PASS' : key.toUpperCase()}</span><b className={stage.status}>{stage.status}</b></div>)}{latest?.[1].error && <p className="agent-error">{latest[1].error}</p>}{latest?.[1].output && <AgentOutput record={record} agentKey={agent.key} stages={stages} assessment={assessment} />}{!stages.length && <div className="agent-wait">Output appears here when this agent runs.</div>}</div>;
+  })}</div><div className="execution-log"><div className="log-head"><div><span className="eyebrow">EXECUTION LOG</span><b>Agent sequence</b></div><span>{record.status === 'running' ? <><i className="live-pulse"></i> LIVE</> : record.status.toUpperCase()}</span></div><div className="log-list">{PIPELINE.map(([key, label], index) => { const stage = record.stages?.[key]; return <div className={`log-row ${stage?.status ?? 'waiting'}`} key={key}><span className="log-index">{String(index + 1).padStart(2, '0')}</span><div className="log-detail"><b>{label}</b><small>{stage?.completedAt ? formatDate(stage.completedAt) : stage?.startedAt ? 'Currently running' : 'Awaiting previous stage'}</small></div><span className="log-state">{stage?.status === 'completed' ? '✓' : stage?.status === 'thinking' ? <i className="tiny-spinner"></i> : stage?.status === 'failed' ? '!' : '·'}</span></div>; })}</div>{record.error && <div className="error-callout"><b>Analysis stopped</b><p>{record.error}</p><small>Completed stages and their outputs remain in local history.</small></div>}</div><DecisionAssessment view={assessment} /></div>;
 }
 
-function AgentOutput({ record, agentKey, stages }) {
+function AgentOutput({ record, agentKey, stages, assessment }) {
   const current = stages.filter(([, stage]) => stage?.output).at(-1)?.[1].output;
   if (agentKey === 'strategist') {
     const recommended = current.strategies.find((item) => item.id === current.recommendedStrategyId);
     const isRevision = Boolean(current.responseToCriticism);
+    const mitigation = assessment?.strategies.flatMap((item) => item.challenges);
     return <div className="agent-output">
       <p>{current.responseToCriticism || recommended?.description || current.strategies[0]?.description}</p>
       <div className="output-label">{isRevision ? 'REVISED RECOMMENDATION' : 'RECOMMENDED START'}</div>
       <b>{strategyName({ ...record, stages: { ...record.stages, revision: { output: current }, strategist: { output: current } } }, current.recommendedStrategyId)}</b>
       <div className="mini-options">{current.strategies.map((item) => <span key={item.id}><small>{item.id}</small>{item.title}</span>)}</div>
-      {isRevision && <details><summary>Challenge decisions ({current.challengeResolutions?.length ?? 0})</summary>{(current.challengeResolutions ?? []).map((resolution) => <p key={resolution.challengeId}><b>{resolution.disposition.toUpperCase()} · {resolution.challengeId}</b> — {resolution.rationale}</p>)}</details>}
+      {isRevision && <details><summary>Challenge decisions ({current.challengeResolutions?.length ?? 0})</summary>{(current.challengeResolutions ?? []).map((resolution) => <div key={resolution.challengeId}><p><b>{resolution.disposition.toUpperCase()} · {resolution.challengeId}</b> — {resolution.rationale}</p>{mitigation && <AssessmentList items={mitigation.filter((item) => item.challengeId === resolution.challengeId)} />}</div>)}</details>}
     </div>;
   }
   if (agentKey === 'analyst') {
+    const unknowns = visibleAgentItems(current.keyUnknowns);
+    const comparisons = visibleAgentItems(current.comparisons);
+    const hasFlags = record.assessment?.findings.some((item) => item.stage === 'analyst');
     const ranked = [...current.evaluations].sort((a, b) => b.score - a.score || a.strategyId.localeCompare(b.strategyId));
-    return <div className="agent-output"><div className="evaluation-list">{ranked.map((item, index) => <div key={item.strategyId}><span>{index + 1}. {strategyName(record, item.strategyId)}</span><b>{item.score}<small>/100</small></b></div>)}</div><p>{current.comparisons[0] ?? 'Options compared against stated goals.'}</p><details><summary>{current.keyUnknowns.length} key unknowns</summary><ul>{current.keyUnknowns.map((x) => <li key={x}>{x}</li>)}</ul></details></div>;
+    return <div className="agent-output"><div className="evaluation-list">{ranked.map((item, index) => <div key={item.strategyId}><span>{index + 1}. {strategyName(record, item.strategyId)}</span><b>{item.score}<small>/100</small></b></div>)}</div><div className="output-label">ANALYST COMPARISONS{hasFlags ? ' · SEE INTEGRITY FINDINGS' : ''}</div>{comparisons.length ? comparisons.map((item) => <p key={item}>{item}</p>) : <p>No comparison narrative recorded.</p>}<details open={unknowns.length > 0}><summary>Key unknowns ({unknowns.length})</summary>{unknowns.length ? <ul>{unknowns.map((item) => <li key={item}>{item}</li>)}</ul> : <p>No readable unknowns recorded.</p>}</details></div>;
   }
   if (agentKey === 'devilsAdvocate') return <div className="agent-output"><p>{current.alternativeInterpretation}</p>{current.challenges.map((item) => <details key={item.challengeId ?? `${item.strategyId}-${item.failureCondition}`}><summary>{item.challengeId && <small>{item.challengeId} · </small>}{strategyName(record, item.strategyId)} · {item.failureCondition}</summary><p>{item.weakness}</p><p><b>Mitigation:</b> {item.mitigation}</p></details>)}</div>;
   if (agentKey === 'simulator') return <div className="agent-output scenario-mini-list">{current.scenarios.map((scenario) => <div key={scenario.type}><span className={`scenario-dot ${scenario.type}`}></span><b>{scenario.type}</b><p>{scenario.outcome}</p>{scenario.strategyOutcomes?.map((item) => <p key={item.strategyId}><b>{strategyName(record, item.strategyId)}:</b> {item.outcome}</p>)}</div>)}{current.excludedStrategies?.map((item) => <p key={item.strategyId}><b>Excluded · {strategyName(record, item.strategyId)}:</b> {item.reason}</p>)}</div>;
   const review = current.analystScoreReview;
-  return <div className="agent-output"><div className="judge-call"><span>RECOMMENDED PATH</span><b>{strategyName(record, current.recommendedStrategyId)}</b><small>{current.confidence.level} confidence · {confidencePercent(record, current.confidence.score)}/100</small></div><p>{current.executiveSummary}</p>{review && <details><summary>Analyst score review</summary><p>Top score: {review.topScoringStrategyIds?.join(', ')} · selected score: {review.selectedScore}/100</p>{review.ranking?.map((item) => <p key={item.strategyId}>Rank {item.rank}: {strategyName(record, item.strategyId)} · {item.score}/100</p>)}{review.overrideReason && <p>{review.overrideReason}</p>}</details>}{(current.agentDisagreements ?? []).map((item) => <details key={item.stage}><summary>Disagreement with {item.stage}</summary><p>{item.resolution}</p></details>)}{record.stages?.judge?.notes?.map((note, index) => <small className="agent-note" key={index}>{note}</small>)}</div>;
+  const readiness = assessment?.readiness;
+  return <div className="agent-output"><div className="judge-call"><span>{readiness ?? "Recommended path"}</span><b>{strategyName(record, current.recommendedStrategyId)}</b>{!readiness && <small>{current.confidence.level} confidence · {confidencePercent(record, current.confidence.score)}/100</small>}</div><p>{current.executiveSummary}</p>{review && <details><summary>Analyst score review</summary><p>Top score: {review.topScoringStrategyIds?.join(', ')} · selected score: {review.selectedScore}/100</p>{review.ranking?.map((item) => <p key={item.strategyId}>Rank {item.rank}: {strategyName(record, item.strategyId)} · {item.score}/100</p>)}{review.overrideReason && <p>{review.overrideReason}</p>}</details>}{(current.agentDisagreements ?? []).map((item) => <details key={item.stage}><summary>Disagreement with {item.stage}</summary><p>{item.resolution}</p></details>)}{record.stages?.judge?.notes?.map((note, index) => <small className="agent-note" key={index}>{note}</small>)}</div>;
 }
 
 function ForkMap({ record }) {
@@ -442,13 +451,16 @@ function ForkMap({ record }) {
   const excluded = new Map(analysis.excludedStrategies.map((item) => [item.strategyId, item.reason]));
   const scores = new Map(analysis.comparativeScores.map((item) => [item.strategyId, item]));
   const recommended = record.report?.recommendedStrategyId;
-  return <div className="fork-map-wrap"><div className="fork-map-intro"><div><div className="eyebrow">DECISION TREE / ANALYSIS-DERIVED</div><h2>Where the options lead.</h2><p>Strategies, challenges, and futures shown here come from this analysis.</p></div><span className="map-legend"><i className="legend-path"></i> RECOMMENDED PATH</span></div><div className="fork-tree"><div className="fork-origin"><span className="tree-node-tag">THE DECISION</span><b>{record.question}</b></div><div className="fork-branches">{strategies.map((strategy) => {
+  const { assessment } = analysis;
+  const conditional = record.assessment?.recommendation?.status === "conditional";
+  return <div className="fork-map-wrap"><div className="fork-map-intro"><div><div className="eyebrow">DECISION TREE / ANALYSIS-DERIVED</div><h2>Where the options lead.</h2><p>Strategies, challenges, and futures shown here come from this analysis.</p></div><span className="map-legend"><i className="legend-path"></i> {assessment?.readiness ?? "Recommended path"}</span></div>{assessment?.noFullyCompliant && <p className="integrity-alert">{assessment.noFullyCompliant}</p>}{assessment && <AssessmentList items={[...assessment.blockers, ...assessment.unmeasured, ...assessment.baselineChecks, ...assessment.findings.filter((item) => !item.strategyIds.length)]} />}<div className="fork-tree"><div className="fork-origin"><span className="tree-node-tag">THE DECISION</span><b>{record.question}</b></div><div className="fork-branches">{strategies.map((strategy) => {
     const branchChallenges = challenges.filter((item) => item.strategyId === strategy.id);
     const branchScore = scores.get(strategy.id);
+    const strategyAssessment = assessment?.strategies.find((item) => item.id === strategy.id);
     const isRecommended = recommended === strategy.id;
     const resolutions = analysis.challengeResolutions.filter((item) => branchChallenges.some((challenge) => challenge.challengeId === item.challengeId));
     const linkedScenarios = scenarios.map((scenario) => ({ scenario, outcome: scenario.strategyOutcomes?.find((item) => item.strategyId === strategy.id) }));
-    return <div className={`fork-branch ${isRecommended ? 'recommended' : ''}`} key={strategy.id}><div className="branch-wire"></div><div className="branch-option"><div className="branch-title"><span className={`option-marker ${isRecommended ? 'selected' : ''}`}>{isRecommended ? '✓' : '↗'}</span><div><span className="tree-node-tag">{isRecommended ? 'RECOMMENDED' : 'OPTION'} · {strategy.id}</span><b>{strategy.title}</b></div>{isRecommended && <span className="recommend-badge">JUDGE PICK</span>}</div><p>{strategy.description}</p>{branchScore && <div className="map-score">ANALYST SCORE <b>{branchScore.score}/100</b> · RANK {branchScore.rank ?? '—'}</div>}<div className="branch-challenges"><span>CHALLENGE DECISIONS</span>{branchChallenges.length ? branchChallenges.map((challenge) => { const resolution = resolutions.find((item) => item.challengeId === challenge.challengeId); return <div key={challenge.challengeId ?? challenge.failureCondition}><b>{resolution?.disposition?.toUpperCase() ?? 'REVIEW'}</b> {challenge.weakness}{resolution && <small>{resolution.rationale}</small>}</div>; }) : <div className="muted">No challenge linked to this path.</div>}</div>{excluded.has(strategy.id) && <div className="scenario-scope">Excluded from simulation: {excluded.get(strategy.id)}</div>}{scenarios.length > 0 && <div className="branch-scenarios">{linkedScenarios.map(({ scenario, outcome }) => <div className={`scenario-card ${scenario.type}`} key={scenario.type}><span>{scenario.type}</span><p>{outcome?.outcome ?? (analysis.simulation.strongestOption === strategy.id ? scenario.outcome : 'No strategy-linked outcome was recorded.')}</p></div>)}</div>}</div></div>;
+    return <div className={`fork-branch ${isRecommended ? (conditional ? 'conditional' : 'recommended') : ''}`} key={strategy.id}><div className="branch-wire"></div><div className="branch-option"><div className="branch-title"><span className={`option-marker ${isRecommended && !conditional ? 'selected' : ''}`}>{isRecommended && !conditional ? '✓' : '↗'}</span><div><span className="tree-node-tag">{isRecommended ? (conditional ? 'CONDITIONAL' : 'RECOMMENDED') : 'OPTION'} · {strategy.id}</span><b>{strategy.title}</b></div>{isRecommended && <span className="recommend-badge">JUDGE PICK</span>}</div><p>{strategy.description}</p>{branchScore && <div className="map-score">ANALYST SCORE <b>{branchScore.score}/100</b> · RANK {branchScore.rank ?? '—'}</div>}{strategyAssessment && <StrategyAssessment strategy={strategyAssessment} compact />}<div className="branch-challenges"><span>CHALLENGE DECISIONS</span>{branchChallenges.length ? branchChallenges.map((challenge) => { const resolution = resolutions.find((item) => item.challengeId === challenge.challengeId); return <div key={challenge.challengeId ?? challenge.failureCondition}><b>{resolution?.disposition?.toUpperCase() ?? 'REVIEW'}</b> {challenge.weakness}{resolution && <small>{resolution.rationale}</small>}</div>; }) : <div className="muted">No challenge linked to this path.</div>}</div>{excluded.has(strategy.id) && <div className="scenario-scope">Excluded from simulation: {excluded.get(strategy.id)}</div>}{scenarios.length > 0 && <div className="branch-scenarios">{linkedScenarios.map(({ scenario, outcome }) => <div className={`scenario-card ${scenario.type}`} key={scenario.type}><span>{scenario.type}</span><p>{outcome?.outcome ?? (analysis.simulation.strongestOption === strategy.id ? scenario.outcome : 'No strategy-linked outcome was recorded.')}</p></div>)}</div>}</div></div>;
   })}{!strategies.length && <div className="map-empty">Strategy options will appear after the first agent completes.</div>}</div></div><div className="map-footnote"><span>ⓘ</span> Scenario descriptions are model-generated possibilities, not forecasts or verified external facts.</div></div>;
 }
 
@@ -456,12 +468,14 @@ function ReportView({ record, onExport, onMap }) {
   const report = record.report;
   if (!report) return <div className="report-empty"><div className="report-empty-mark">◌</div><h2>The report is taking shape.</h2><p>{record.status === 'running' ? 'The Orchestrator writes the final synthesis after all previous stages are complete.' : record.error || 'A complete report is not available for this run.'}</p><button className="button button-outline" onClick={() => onMap()}>Review the analysis map</button></div>;
   const analysis = analysisViewData(record);
+  const { assessment } = analysis;
   const selected = analysis.revisedStrategies.find((item) => item.id === report.recommendedStrategyId) ?? analysis.originalStrategies.find((item) => item.id === report.recommendedStrategyId);
   const facts = record.stages?.revision?.output?.knownFacts ?? record.stages?.strategist?.output?.knownFacts ?? [];
   return <div className="report-layout"><article className="report-main">
     <div className="report-kicker"><span className="report-stamp">F</span><span>FORKCAST DECISION BRIEF<br /><b>{formatDate(record.completedAt || record.updatedAt)}</b></span><span className="report-id">#{record.id.slice(0, 8).toUpperCase()}</span></div>
     <div className="report-title-block"><div className="eyebrow">EXECUTIVE SUMMARY</div><h2>{report.executiveSummary}</h2><p className="report-question">“{record.question}”</p></div>
-    <div className="recommendation-block"><div className="recommendation-top"><span className="rec-icon">↗</span><span>RECOMMENDED STRATEGY</span><span className="confidence-pill">{report.confidence.level} confidence · {confidencePercent(record, report.confidence.score)}/100</span></div><h3>{selected?.title ?? report.recommendedStrategyId}</h3><p>{report.recommendation}</p><div className="rec-rationale"><span>WHY THIS FITS</span><p>{selected?.rationale ?? report.reasons[0]}</p></div></div>
+    <div className="recommendation-block"><div className="recommendation-top"><span className="rec-icon">↗</span><span>{assessment?.readiness ?? "Recommended strategy"}</span>{!assessment && <span className="confidence-pill">{report.confidence.level} confidence · {confidencePercent(record, report.confidence.score)}/100</span>}</div><h3>{selected?.title ?? report.recommendedStrategyId}</h3><p>{report.recommendation}</p><div className="rec-rationale"><span>WHY THIS FITS</span><p>{selected?.rationale ?? report.reasons[0]}</p></div></div>
+    <DecisionAssessment view={assessment} />
     <ReportSection title="The case for this path" number="01"><ul className="reason-list">{report.reasons.map((item, index) => <li key={index}><span>{String(index + 1).padStart(2, '0')}</span><p>{item}</p></li>)}</ul></ReportSection>
     <ReportSection title="Strategy lineage and comparative scores" number="02"><div className="comparison-list">{analysis.originalStrategies.map((original) => {
       const revised = analysis.revisedStrategies.find((item) => item.id === original.id);
@@ -469,15 +483,15 @@ function ReportView({ record, onExport, onMap }) {
       return <div className="comparison-row" key={original.id}><div className="comparison-head"><b>{original.id} · {original.title}</b><span>{score ? `Analyst rank ${score.rank ?? '—'} · ${score.score}/100` : 'No Analyst score'}</span></div><p><small>ORIGINAL</small> {original.description}</p>{revised && <p><small>REVISED · {revised.id}</small> {revised.description}</p>}</div>;
     })}</div><div className="analyst-review"><b>Analyst score review</b><p>Top-scoring strategies: {analysis.analystScoreReview?.topScoringStrategyIds?.join(', ') || 'Not recorded.'}</p><p>Judge selection: {analysis.analystScoreReview?.selectedStrategyId ?? report.recommendedStrategyId} · {analysis.analystScoreReview?.selectedScore ?? '—'}/100</p><p>{analysis.analystScoreReview?.overrideReason || 'No override of the Analyst top score.'}</p></div></ReportSection>
     <ReportSection title="Agent disagreements" number="03">{analysis.agentDisagreements.length ? <div className="resolution-list">{analysis.agentDisagreements.map((item) => <div key={item.stage}><b>{item.stage} favored {item.preferredStrategyIds.map((id) => strategyName(record, id)).join(', ')}</b><p>{item.resolution}</p></div>)}</div> : <p className="muted">No recommendation disagreements were recorded.</p>}</ReportSection>
-    <ReportSection title="Devil’s Advocate decisions" number="04">{analysis.challengeResolutions.length ? <div className="resolution-list">{analysis.challengeResolutions.map((item) => <div key={item.challengeId}><b className={`resolution-status ${item.disposition}`}>{item.disposition.toUpperCase()} · {item.challengeId} · {strategyName(record, item.strategyId)}</b><p>{item.challenge} <span>Failure condition:</span> {item.failureCondition}</p><p><span>Decision rationale:</span> {item.rationale}</p></div>)}</div> : <p className="muted">No challenge resolutions recorded for this legacy run.</p>}</ReportSection>
+    <ReportSection title="Devil’s Advocate decisions" number="04">{analysis.challengeResolutions.length ? <div className="resolution-list">{analysis.challengeResolutions.map((item) => <div key={item.challengeId}><b className={`resolution-status${assessment ? '' : ' ' + item.disposition}`}>{item.disposition.toUpperCase()} · {item.challengeId} · {strategyName(record, item.strategyId)}</b><p>{item.challenge} <span>Failure condition:</span> {item.failureCondition}</p><p><span>Decision rationale:</span> {item.rationale}</p></div>)}</div> : <p className="muted">No challenge resolutions recorded for this legacy run.</p>}</ReportSection>
     <ReportSection title="Alternatives considered by the Judge" number="05"><div className="alternatives-list">{report.alternatives.map((item) => <div key={item.strategyId}><span>{strategyName(record, item.strategyId)}</span><p>{item.whyNot}</p></div>)}</div></ReportSection>
     <ReportSection title="Risk register" number="06"><div className="risk-list">{report.riskAnalysis.map((item, index) => <div className="risk-row" key={index}><span className={`severity ${item.severity.toLowerCase()}`}>{item.severity}</span><div><b>{item.risk}</b><p><span>MITIGATION</span> {item.mitigation}</p></div></div>)}</div></ReportSection>
     <ReportSection title="Scenarios by strategy" number="07"><div className="scenario-grid">{analysis.scenarios.map((scenario) => <div className={`report-scenario ${scenario.type}`} key={scenario.type}><div><span className={`scenario-dot ${scenario.type}`}></span>{scenario.type}</div>{scenario.strategyOutcomes?.length ? scenario.strategyOutcomes.map((outcome) => <div className="scenario-outcome" key={outcome.strategyId}><b>{strategyName(record, outcome.strategyId)}</b><p>{outcome.outcome}</p><small>ASSUMPTIONS</small><p>{outcome.assumptions.join(' · ')}</p><small>EARLY WARNINGS</small><p>{outcome.earlyWarnings.join(' · ')}</p></div>) : <><b>{scenario.outcome}</b><small>ASSUMPTIONS</small><p>{scenario.assumptions.join(' · ')}</p><small>EARLY WARNINGS</small><p>{scenario.earlyWarnings.join(' · ')}</p></>}</div>)}</div><div className="excluded-list"><b>Excluded strategies</b>{analysis.excludedStrategies.length ? analysis.excludedStrategies.map((item) => <p key={item.strategyId}>{strategyName(record, item.strategyId)}: {item.reason}</p>) : <p className="muted">No revised strategy was excluded.</p>}</div></ReportSection>
-    <ReportSection title="Assumptions & uncertainties" number="08"><div className="uncertainty-grid"><div><span className="subsection-label">SUPPLIED CONTEXT</span><p>{record.context || 'No additional context supplied.'}</p>{record.objectives && <p><b>Objective:</b> {record.objectives}</p>}{record.constraints?.length > 0 && <ul>{record.constraints.map((item, index) => <li key={index}><b>Constraint:</b> {item}</li>)}</ul>}</div><div><span className="subsection-label">MODEL-EXTRACTED FACTS</span>{facts.length ? <ul>{facts.map((item, index) => <li key={index}>{item}</li>)}</ul> : <p className="muted">No fact list was extracted.</p>}<small>Extracted from your inputs; not externally verified.</small></div><div><span className="subsection-label">ASSUMPTIONS</span><ul>{report.assumptions.map((item, index) => <li key={index}>{item}</li>)}</ul></div><div><span className="subsection-label">STILL UNCERTAIN</span><ul>{report.uncertainties.map((item, index) => <li key={index}>{item}</li>)}</ul></div></div></ReportSection>
+    <ReportSection title="Assumptions & uncertainties" number="08"><div className="uncertainty-grid"><div><span className="subsection-label">SUPPLIED CONTEXT</span><p>{record.context || 'No additional context supplied.'}</p>{record.objectives && <p><b>Objective:</b> {record.objectives}</p>}{record.constraints?.length > 0 && <ul>{record.constraints.map((item, index) => <li key={index}><b>Constraint:</b> {item}</li>)}</ul>}</div><div><span className="subsection-label">MODEL-EXTRACTED FACTS</span>{facts.length ? <ul>{facts.map((item, index) => <li key={index}>{item}</li>)}</ul> : <p className="muted">No fact list was extracted.</p>}<small>Review model-extracted claims against the supplied measurements.</small></div><div><span className="subsection-label">ASSUMPTIONS</span><ul>{report.assumptions.map((item, index) => <li key={index}>{item}</li>)}</ul></div><div><span className="subsection-label">STILL UNCERTAIN</span><ul>{report.uncertainties.map((item, index) => <li key={index}>{item}</li>)}</ul></div></div></ReportSection>
     <ReportSection title="Recommended next actions" number="09"><div className="action-plan">{report.actionPlan.map((item, index) => <div key={index}><span>{String(index + 1).padStart(2, '0')}</span><div><small>{item.timeframe}</small><b>{item.action}</b></div><i></i></div>)}</div></ReportSection>
     <ReportSection title="External research" number="10"><p>{report.research?.note || 'No research metadata was recorded for this report.'}</p>{report.research?.sources?.length ? <div className="resolution-list">{report.research.sources.map((source, index) => <div key={source.url || index}><b><a href={source.url} target="_blank" rel="noreferrer">{source.title || source.domain || `Source ${index + 1}`}</a></b><p>{source.domain} · {source.contentStatus === 'retrieved' ? 'PAGE RETRIEVED' : 'SEARCH RESULT ONLY'}</p><p>{source.snippet || 'No search snippet was supplied.'}</p></div>)}</div> : <p className="muted">No usable external sources were available. This report relies on local-model analysis and the information supplied with the decision.</p>}</ReportSection>
     <div className="report-disclaimer">LOCAL OLLAMA ANALYSIS · SEARXNG RESEARCH WHEN AVAILABLE<br />External sources are unverified research leads. Scenarios are model-generated possibilities, not forecasts.</div>
-  </article><aside className="report-aside"><div className="confidence-card"><div className="eyebrow">JUDGE CONFIDENCE</div><strong>{confidencePercent(record, report.confidence.score)}<small>/100</small></strong><div className="confidence-track"><i style={{ width: `${confidencePercent(record, report.confidence.score)}%` }}></i></div><span className={`confidence-level ${report.confidence.level}`}>{report.confidence.level} confidence</span><p>{report.confidence.rationale}</p></div><div className="aside-card report-tools"><div className="eyebrow">REPORT TOOLS</div><button className="tool-button" onClick={onExport}><span>↓</span><div><b>Export as Markdown</b><small>Portable .md file</small></div><i>↗</i></button><button className="tool-button" onClick={() => window.print()}><span>▤</span><div><b>Print / Save PDF</b><small>Use your browser print dialog</small></div><i>↗</i></button><button className="tool-button" onClick={onMap}><span>⑂</span><div><b>Explore fork map</b><small>Compare paths visually</small></div><i>↗</i></button></div><div className="confidence-note"><b>How to read confidence</b><p>{report.confidence.rationale}</p><span>Confidence reflects evidence completeness and alignment, not certainty of outcome.</span></div></aside></div>;
+  </article><aside className="report-aside"><div className="confidence-card"><div className="eyebrow">{assessment ? "JUDGE EVIDENCE RATING" : "JUDGE CONFIDENCE"}</div><strong>{confidencePercent(record, report.confidence.score)}<small>/100</small></strong>{!assessment && <div className="confidence-track"><i style={{ width: `${confidencePercent(record, report.confidence.score)}%` }}></i></div>}<span className={`confidence-level ${report.confidence.level}`}>{report.confidence.level} {assessment ? "subjective evidence rating" : "confidence"}</span><p>{report.confidence.rationale}</p></div><div className="aside-card report-tools"><div className="eyebrow">REPORT TOOLS</div><button className="tool-button" onClick={onExport}><span>↓</span><div><b>Export as Markdown</b><small>Portable .md file</small></div><i>↗</i></button><button className="tool-button" onClick={() => window.print()}><span>▤</span><div><b>Print / Save PDF</b><small>Use your browser print dialog</small></div><i>↗</i></button><button className="tool-button" onClick={onMap}><span>⑂</span><div><b>Explore fork map</b><small>Compare paths visually</small></div><i>↗</i></button></div><div className="confidence-note"><b>How to read confidence</b><p>{report.confidence.rationale}</p><span>The Judge rates the available evidence subjectively. Readiness comes from the recorded integrity checks.</span></div></aside></div>;
 }
 
 function ReportSection({ title, number, children }) { return <section className="report-section"><div className="report-section-head"><span>{number}</span><h3>{title}</h3></div>{children}</section>; }

@@ -1,0 +1,87 @@
+const statuses = {
+  satisfied: 'Satisfied on current evidence', violated: 'Violated', unknown: 'Unknown', not_applicable: 'Not applicable',
+  unresolved: 'Unresolved', partially_mitigated: 'Partially mitigated', deferred: 'Deferred', resolved: 'Resolved',
+};
+const stageNames = { strategist: 'Strategist', analyst: 'Analyst', devilsAdvocate: 'Devil’s Advocate', revision: 'Revision', simulator: 'Simulator', judge: 'Judge' };
+const numeric = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 15 });
+const quantity = (value, unit) => value == null ? 'Unknown' : `${numeric.format(value)} ${unit}`;
+const month = (value) => value == null ? '' : ` at month ${value}`;
+const metric = (value) => value.replaceAll('_', ' ');
+
+export function visibleAgentItems(items = []) {
+  return [...new Set(items.flatMap((item) => {
+    if (typeof item !== 'string') return [];
+    const text = item.trim();
+    return /[\p{L}\p{N}]/u.test(text) && !/^(?:todo|tbd|placeholder|sample text)$/i.test(text) ? [text] : [];
+  }))];
+}
+
+export function assessmentViewData(assessment, strategyName) {
+  if (!assessment) return null;
+  const requirements = new Map(assessment.requirements.map((item) => [item.id, item]));
+  const checkRow = (check) => {
+    const requirement = requirements.get(check.requirementId);
+    const threshold = `${requirement.operator} ${quantity(requirement.value, requirement.unit)}${month(requirement.month)}`;
+    const value = check.value == null ? '' : ` · ${quantity(check.value, requirement.unit)} (${check.source === 'supplied' ? 'supplied' : 'model estimate'})`;
+    const status = check.status === 'violated' && requirement.kind === 'objective' ? 'Objective shortfall' : statuses[check.status];
+    const gap = check.status === 'violated' ? Math.abs(check.value - requirement.value) : null;
+    const distance = gap === 0 ? ' · value sits at a strict boundary' : gap !== null ? ` · ${quantity(gap, requirement.unit)} from threshold` : '';
+    return {
+      id: check.requirementId, status: check.status,
+      text: `${requirement.kind === 'hard' ? 'Hard constraint' : 'Objective'} · ${requirement.label} (${threshold}) — ${status}${value}${distance}${check.reason ? `. ${check.reason}` : ''}`,
+    };
+  };
+  const cash = assessment.fixedCash;
+  const fixedCostLines = cash?.periods.map((item) => [
+    `Month ${item.month} fixed expenses · ${quantity(item.fixedExpenses, cash.unit)}`,
+    `Month ${item.month} capital after fixed expenses · ${quantity(item.remainingCapital, cash.unit)}`,
+    ...(item.month === cash.horizon ? [`Additional spending capacity while preserving the minimum reserve · ${quantity(item.additionalSpendingCapacity, cash.unit)}`] : []),
+  ]).flat() ?? [];
+  if (cash && !cash.horizon) fixedCostLines.push('Decision horizon · Unknown');
+  const findings = assessment.findings.map((item) => ({ ...item, text: `${stageNames[item.stage]} · ${item.message}` }));
+  const challenges = assessment.challenges.map((item) => ({
+    ...item,
+    text: `${item.challengeId} · ${item.disposition ?? 'awaiting review'} · ${statuses[item.status]}${item.evidence ? `. ${item.evidenceSource === 'computed' ? 'Computed evidence' : 'Model-reported mitigation'} · ${item.evidence}` : ''}`,
+  }));
+  return {
+    noFullyCompliant: assessment.noFullyCompliant ? 'No fully compliant strategy has been identified.' : null,
+    readiness: assessment.recommendation?.status === 'conditional' ? 'Conditional recommendation'
+      : assessment.recommendation?.status === 'ready' ? 'Recommendation supported by recorded checks' : null,
+    blockers: assessment.recommendation?.blockers ?? [],
+    facts: assessment.facts.map((item) => `${metric(item.metric)} · ${quantity(item.value, item.unit)}${month(item.month)}`),
+    unmeasured: assessment.unmeasured.map((item) => `${item.kind === 'hard' ? 'Hard constraint' : 'Objective'} · ${item.label} — Unknown`),
+    baselineChecks: assessment.baselineChecks.map(checkRow),
+    fixedCostLines,
+    findings,
+    criticalUnknowns: visibleAgentItems(assessment.criticalUnknowns),
+    strategies: assessment.strategies.map((item) => ({
+      id: item.strategyId, name: strategyName(item.strategyId),
+      compliance: item.compliance, complianceText: item.compliance === 'not_applicable' ? 'No applicable hard constraints recorded' : statuses[item.compliance],
+      checks: item.checks.map(checkRow),
+      estimates: item.estimates.map((entry) => `${metric(entry.metric)} · ${quantity(entry.value, entry.unit)}${month(entry.month)} — ${entry.basis}`),
+      scenarios: item.scenarios.map((scenario) => ({
+        type: scenario.type,
+        checks: scenario.checks.map(checkRow),
+        reconciliations: scenario.reconciliations.map((entry) => `${metric(entry.metric)} changes from ${quantity(entry.baseline, entry.unit)} to ${quantity(entry.value, entry.unit)}${month(entry.month)} · ${entry.explanation}`),
+      })),
+      findings: findings.filter((entry) => entry.strategyIds.includes(item.strategyId)),
+      challenges: challenges.filter((entry) => entry.strategyId === item.strategyId),
+    })),
+  };
+}
+
+export function assessmentMarkdown(view) {
+  if (!view) return '';
+  const bullets = (items) => items.map((item) => `- ${item}`).join('\n');
+  const section = (title, items) => items.length ? `### ${title}\n\n${bullets(items)}\n\n` : '';
+  const checks = (items) => items.map((item) => item.text);
+  return '\n## Decision integrity\n\n' + [view.readiness, view.noFullyCompliant, bullets(view.blockers)].filter(Boolean).join('\n\n') + '\n\n' +
+    section('Supplied measurements', view.facts) +
+    section('Computed baseline assuming no revenue or additional expenditure', view.fixedCostLines) +
+    section('Unmeasured requirements', view.unmeasured) + section('Baseline requirement checks', checks(view.baselineChecks)) +
+    section('Critical unknowns', view.criticalUnknowns) + section('Integrity findings', checks(view.findings)) +
+    view.strategies.map((strategy) => `### ${strategy.name}\n\n**Hard constraint compliance:** ${strategy.complianceText}\n\n${bullets([
+      ...checks(strategy.checks), ...strategy.estimates.map((estimate) => `Model estimate · ${estimate}`), ...checks(strategy.challenges),
+      ...strategy.scenarios.flatMap((scenario) => [...checks(scenario.checks), ...scenario.reconciliations].map((text) => `${scenario.type} · ${text}`)),
+    ])}\n\n`).join('');
+}
