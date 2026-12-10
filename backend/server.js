@@ -4,12 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { JsonStore } from './store.js';
+import { InferenceTelemetryStore } from './inference-telemetry.js';
 import { OllamaClient } from './ollama.js';
 import { DecisionOrchestrator } from './orchestrator.js';
 import { validateDecisionInput, validateSettings } from './validation.js';
-import { serverPort, projectRoot } from './config.js';
+import { loadRuntimeConfig, projectRoot } from './config.js';
 
-export function createApp({ store, ollama, orchestrator } = {}) {
+export function createApp({ store, ollama, orchestrator, telemetry = null } = {}) {
   const app = express();
   const localStore = store;
   const localOllama = ollama;
@@ -105,6 +106,12 @@ export function createApp({ store, ollama, orchestrator } = {}) {
       res.json(record);
     } catch (error) { next(error); }
   });
+  app.get('/api/decisions/:id/performance', async (req, res, next) => {
+    try {
+      if (!await localStore.getDecision(req.params.id)) return res.status(404).json({ error: 'Decision not found.' });
+      res.set('Cache-Control', 'no-store').json({ runs: telemetry?.forDecision(req.params.id) ?? [] });
+    } catch (error) { next(error); }
+  });
   app.get('/api/decisions/:id/events', (req, res) => {
     const id = req.params.id;
     const record = localOrchestrator.jobs.get(id)?.record;
@@ -147,16 +154,26 @@ export function createApp({ store, ollama, orchestrator } = {}) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const store = await new JsonStore().init();
+  const config = loadRuntimeConfig();
+  const store = await new JsonStore(config.directory, config).init();
+  const telemetry = await new InferenceTelemetryStore(store.directory).init();
   const ollama = new OllamaClient(() => store.getSettings());
-  const research = new SearxngResearch();
-  const orchestrator = new DecisionOrchestrator({ store, ollama, research });
-  const app = createApp({ store, ollama, orchestrator });
-  const server = app.listen(serverPort, '127.0.0.1', () => console.log(`FORKCAST API ready at http://127.0.0.1:${serverPort}`));
+  const research = new SearxngResearch(config.researchBaseUrl);
+  const orchestrator = new DecisionOrchestrator({ store, ollama, research, telemetry });
+  const app = createApp({ store, ollama, orchestrator, telemetry });
+  const server = app.listen(config.port, '127.0.0.1', () => console.log(`FORKCAST API ready at http://127.0.0.1:${config.port}`));
 
+  let shuttingDown = false;
   function shutdown() {
-    for (const id of orchestrator.jobs.keys()) void orchestrator.cancel(id);
-    server.close(() => process.exit(0));
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const jobs = [...orchestrator.jobs.values()];
+    for (const job of jobs) void orchestrator.cancel(job.id);
+    server.close(async () => {
+      await Promise.allSettled(jobs.map((job) => job.execution));
+      await telemetry.flush();
+      process.exit(0);
+    });
     setTimeout(() => process.exit(1), 5000).unref();
   }
   process.on('SIGINT', shutdown);

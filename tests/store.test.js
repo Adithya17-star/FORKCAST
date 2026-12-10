@@ -1,16 +1,17 @@
+import { testStore } from './support/store.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { atomicRename, isValidStore, JsonStore } from '../backend/store.js';
-import { decisionIntegrityIssues, agentOutputIssues, validateAgentOutput } from '../backend/validation.js';
+import { atomicRename, isValidStore } from '../backend/store.js';
+import { decisionIntegrityIssues, agentOutputIssues } from '../backend/validation.js';
 
 async function tempStore(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'forkcast-store-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  return { directory, store: await new JsonStore(directory).init() };
+  return { directory, store: await testStore(directory).init() };
 }
 
 function knownTitleCutoffStore() {
@@ -38,7 +39,7 @@ test('JSON persistence survives a new store instance and supports search/update/
   const { directory, store } = await tempStore(t);
   await store.addDecision({ id: 'abc', title: 'Career move', question: 'Change jobs?', status: 'completed', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' });
   await store.updateSettings({ model: 'qwen3:4b' });
-  const reopened = await new JsonStore(directory).init();
+  const reopened = await testStore(directory).init();
   assert.equal((await reopened.getDecision('abc')).title, 'Career move');
   assert.equal((await reopened.getSettings()).model, 'qwen3:4b');
   assert.equal((await reopened.listDecisions('career')).length, 1);
@@ -71,13 +72,13 @@ test('invalid file is quarantined and interrupted runs are marked safely', async
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'forkcast-corrupt-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   await fs.writeFile(path.join(directory, 'forkcast.json'), '{not json');
-  const recovered = await new JsonStore(directory).init();
+  const recovered = await testStore(directory).init();
   assert.equal((await recovered.getSettings()).model, 'qwen3:4b');
   const files = await fs.readdir(directory);
   assert.ok(files.some((name) => name.startsWith('forkcast.json.invalid-')));
 
   await recovered.addDecision({ id: 'active', title: 'Interrupted run', question: 'Question?', status: 'running', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-  const afterRestart = await new JsonStore(directory).init();
+  const afterRestart = await testStore(directory).init();
   assert.equal((await afterRestart.getDecision('active')).status, 'interrupted');
 });
 
@@ -121,43 +122,12 @@ test('persisted title compatibility is limited to the known cutoff and never rel
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'forkcast-title-compat-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   await fs.writeFile(path.join(directory, 'forkcast.json'), JSON.stringify(historical));
-  const loaded = await new JsonStore(directory).init();
+  const loaded = await testStore(directory).init();
   assert.deepEqual(await loaded.getDecision('historical-title-cutoff'), historical.decisions[0]);
 
   const otherwiseInvalid = structuredClone(historical);
   otherwiseInvalid.decisions[0].stages.strategist.output.confidence = 1.01;
   assert.equal(isValidStore(otherwiseInvalid), false, 'unrelated schema failures remain rejected');
-});
-
-test('both decisions in the preserved quarantine store pass persisted compatibility checks', async (t) => {
-  const quarantinePath = path.join(process.cwd(), 'data', 'forkcast.json.invalid-1796133369274');
-  let raw;
-  try { raw = await fs.readFile(quarantinePath, 'utf8'); }
-  catch (error) {
-    if (error.code === 'ENOENT') return t.skip('The local quarantine fixture is not present in this checkout.');
-    throw error;
-  }
-
-  const quarantined = JSON.parse(raw);
-  const olderId = 'c16d4126-98d8-462b-8a74-4d987816c062';
-  const freshId = '1b133463-70d4-4748-96b3-4c11b3f73bc3';
-  const older = quarantined.decisions.find((decision) => decision.id === olderId);
-  const fresh = quarantined.decisions.find((decision) => decision.id === freshId);
-  assert.ok(older && fresh, 'the quarantine contains both saved decisions');
-  assert.equal(older.status, 'completed');
-  assert.equal(fresh.status, 'failed');
-  assert.equal(agentOutputIssues('strategist', older.stages.strategist.output, {
-    allowPlaceholders: true, allowLegacyConfidencePercent: false,
-  }).some((issue) => /strategies\[2\]\.title must end in a complete word/.test(issue)), true,
-  'strict live validation continues to report the old title issue');
-  for (const decision of [older, fresh]) {
-    assert.equal(validateAgentOutput('strategist', decision.stages.strategist.output, {
-      allowPlaceholders: true,
-      allowLegacyConfidencePercent: decision.integrityVersion !== 3,
-      allowKnownPersistedTitleCutoff: true,
-    }), true);
-  }
-  assert.equal(isValidStore(quarantined), true, 'all store and cross-stage integrity checks still pass');
 });
 
 test('store loading preserves version-2 decisions saved before Devil\'s Advocate coverage was enforced', () => {
@@ -290,10 +260,18 @@ test('store loads a complete version-2 decision with legacy Judge and report con
     },
     report,
   };
+  const completedWithLegacyTitle = structuredClone(decision);
+  completedWithLegacyTitle.id = 'historical-v3-complete-title-cutoff';
+  completedWithLegacyTitle.integrityVersion = 3;
+  completedWithLegacyTitle.stages.strategist.output.strategies[0].title = 'Scope the pilot whilecontin';
+  completedWithLegacyTitle.report.originalStrategies[0].title = 'Scope the pilot whilecontin';
+  completedWithLegacyTitle.stages.judge.output.confidence.score = 0.74;
+  completedWithLegacyTitle.report.confidence.score = 0.74;
+  assert.ok(agentOutputIssues('strategist', completedWithLegacyTitle.stages.strategist.output).some((issue) => /complete word/.test(issue)));
   const fixture = {
     version: 1,
     settings: { ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen3:4b', timeoutMs: 120_000, style: 'balanced' },
-    decisions: [decision],
+    decisions: [decision, completedWithLegacyTitle, knownTitleCutoffStore().decisions[0]],
   };
   for (const [stage, saved] of Object.entries(decision.stages)) {
     assert.deepEqual(agentOutputIssues(stage, saved.output, { allowPlaceholders: true, allowLegacyConfidencePercent: true }), [], `${stage} schema`);
@@ -302,9 +280,12 @@ test('store loads a complete version-2 decision with legacy Judge and report con
   assert.deepEqual(decisionIntegrityIssues(decision, { allowLegacyChallengeCoverage: true }), [], 'completed decision cross-stage integrity');
   await fs.writeFile(path.join(directory, 'forkcast.json'), JSON.stringify(fixture));
 
-  const reopened = await new JsonStore(directory).init();
+  const reopened = await testStore(directory).init();
   const saved = await reopened.getDecision(decision.id);
   assert.deepEqual(saved, decision);
+  for (const historical of fixture.decisions.slice(1)) {
+    assert.deepEqual(await reopened.getDecision(historical.id), historical);
+  }
   assert.equal(saved.stages.judge.output.confidence.score, 74);
   assert.equal(saved.report.confidence.score, 74);
   const files = await fs.readdir(directory);

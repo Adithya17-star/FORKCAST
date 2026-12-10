@@ -33,6 +33,7 @@ The per-request Ollama timeout defaults to 300,000 ms and can be set in Settings
 | `POST` | `/api/decisions` | Validate a decision and begin asynchronous analysis; returns `202` with its ID. |
 | `GET` | `/api/decisions?q=...&status=...` | Search up to 100 saved history summaries. |
 | `GET` | `/api/decisions/:id` | Retrieve full inputs, stage outputs, and report. |
+| `GET` | `/api/decisions/:id/performance` | Read retained local inference metrics for the decision, including earlier run attempts. |
 | `GET` | `/api/decisions/:id/events` | Subscribe to the live job using Server-Sent Events. Replays events on connection. |
 | `POST` | `/api/decisions/:id/cancel` | Cancel an active job. |
 | `DELETE` | `/api/decisions/:id` | Delete a non-running saved decision. |
@@ -98,6 +99,16 @@ Judge selection leaves `analystScoreReview.overrideReason` empty for any Analyst
 When a Simulator component has only an inadequate top-level `outcome`, the single semantic repair requests `{ "outcome": "…" }`. The application merges the field into the original component and revalidates the result. Other validation failures still use the full-response repair. Simulator validation diagnostics stay in local backend logs. They include the field, reason, and repair attempt, with a redacted excerpt limited to recognizable scenario-label words when applicable. The earlier failed version 5 benchmark did not retain the rejected response text.
 
 The workspace, map, report, and both export formats use the same assessment. Older saved decisions remain readable and fields unavailable in a legacy record are shown as unrecorded.
+
+## Local performance summaries
+
+`GET /api/decisions/:id/performance` returns `{ "runs": [...] }` in attempt order. An existing decision without retained telemetry returns an empty array. A missing decision returns `404`. The endpoint does not rerun analysis or reconstruct metrics for older decisions.
+
+- Each run has `decisionId`, `runId`, `runNumber`, start and end timestamps, terminal status, failure category, and `durationMs`. Stages and logical components have their own boundaries. Run wall time includes research, stage work, and saving the result or failure. A resumed run includes only work in that attempt.
+- `logicalComponentCount` counts component executions. A component can dispatch multiple provider requests because of a transport or format retry and a separate semantic repair. `providerRequestCount` counts actual client dispatches to Ollama, including dispatches that later fail. `providerRetryCount` counts extra attempts within one provider call. `semanticRepairCount` counts components for which a semantic repair was initiated. The component records its repair type and outcome. A failed repair followed by an accepted deterministic fallback is labeled `fallback-used`.
+- Provider rows include the requested model tag when safe to record, timestamps, request wall time, stop reason, prompt and generated tokens, prompt evaluation, generation, and model loading time when Ollama supplies them. Provider durations are converted from nanoseconds to milliseconds. Prompt-size estimates from console diagnostics are excluded. `accumulatedRequestMs`, `promptTokens`, and `generatedTokens` each report a `total` and `measuredRequests` count. Missing measurements are `null`, and a partial total covers only the measured requests. Run wall time, stage durations, component durations, and request wall time are nested measurements. Adding them together would double-count time.
+- `failedLocation` identifies the terminal stage and component when one was active. `slowestComponents` lists up to five components with measured durations. On restart, a retained open run is marked interrupted at an observed restart time. The time and duration at the interruption remain unknown.
+- The backend keeps up to 32 recent runs in a versioned local sidecar alongside the decision store. It retains active runs when making room for a new run. Each run has space for 64 components and four requests per component. A run that hits a component or request cap is marked `limited`. The sidecar contains bounded identifiers, statuses, and measurements. It excludes prompts, responses, error messages, research content, credentials and host URLs. Malformed or unreadable telemetry does not affect decision history or the analysis workflow.
 
 ## Live event format
 

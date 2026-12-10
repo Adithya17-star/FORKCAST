@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { projectRoot, defaults, timeoutOverrideMs } from './config.js';
+import { loadRuntimeConfig } from './config.js';
 import { decisionIntegrityIssues, validateAgentOutput, validateDecisionInput, validateSettings } from './validation.js';
 
 const transientRenameErrors = new Set(['EPERM', 'EACCES', 'EBUSY']);
@@ -65,10 +65,12 @@ export function isValidStore(value) {
 }
 
 export class JsonStore {
-  constructor(directory = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(projectRoot, 'data')) {
-    this.directory = directory;
-    this.filePath = path.join(directory, 'forkcast.json');
-    this.data = { version: 1, settings: { ...defaults }, decisions: [] };
+  constructor(directory, config = loadRuntimeConfig()) {
+    this.directory = directory ?? config.directory;
+    this.filePath = path.join(this.directory, 'forkcast.json');
+    this.defaultSettings = { ...config.settings };
+    this.timeoutOverrideMs = config.timeoutOverrideMs ?? null;
+    this.data = { version: 1, settings: { ...this.defaultSettings }, decisions: [] };
     this.writeQueue = Promise.resolve();
   }
 
@@ -83,7 +85,7 @@ export class JsonStore {
       if (error.code !== 'ENOENT') {
         const quarantinePath = `${this.filePath}.invalid-${Date.now()}`;
         await fs.rename(this.filePath, quarantinePath).catch(() => {});
-        this.data = { version: 1, settings: { ...defaults }, decisions: [] };
+        this.data = { version: 1, settings: { ...this.defaultSettings }, decisions: [] };
       }
     }
     let interrupted = false;
@@ -95,9 +97,10 @@ export class JsonStore {
         interrupted = true;
       }
     }
+    const timeoutOverrideMs = this.timeoutOverrideMs;
     const timeoutChanged = timeoutOverrideMs !== null && this.data.settings.timeoutMs !== timeoutOverrideMs;
     if (interrupted || !this.data.settings.ollamaBaseUrl || timeoutChanged) {
-      this.data.settings = { ...defaults, ...this.data.settings };
+      this.data.settings = { ...this.defaultSettings, ...this.data.settings };
       if (timeoutOverrideMs !== null) this.data.settings.timeoutMs = timeoutOverrideMs;
       await this.persist();
     }

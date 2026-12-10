@@ -200,7 +200,7 @@ export class OllamaClient {
     });
   }
 
-  async request(path, options = {}, { timeoutMs, signal } = {}) {
+  async request(path, options = {}, { timeoutMs, signal, onDispatch } = {}) {
     const settings = await this.settingsProvider();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs ?? settings.timeoutMs ?? 120_000);
@@ -209,7 +209,9 @@ export class OllamaClient {
     if (signal?.aborted) onAbort();
     try {
       if (signal?.aborted) throw new OllamaError('Analysis cancelled.', 'CANCELLED', 499);
-      const response = await this.fetch(`${normalizedBase(settings.ollamaBaseUrl)}${path}`, {
+      const url = `${normalizedBase(settings.ollamaBaseUrl)}${path}`;
+      onDispatch?.();
+      const response = await this.fetch(url, {
         ...options,
         dispatcher: this.dispatcher,
         signal: controller.signal,
@@ -219,10 +221,12 @@ export class OllamaClient {
         const detail = await response.text().catch(() => '');
         throw new OllamaError(`Ollama returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 280)}` : ''}`, 'OLLAMA_HTTP', 503);
       }
-      return await response.json();
+      const body = await response.json();
+      if (controller.signal.aborted) throw controller.signal.reason;
+      return body;
     } catch (error) {
-      if (error instanceof OllamaError) throw error;
       if (signal?.aborted) throw new OllamaError('Analysis cancelled.', 'CANCELLED', 499);
+      if (error instanceof OllamaError) throw error;
       if (controller.signal.aborted) throw new OllamaError(`Ollama did not respond within ${Math.round((timeoutMs ?? 120_000) / 1000)} seconds. Check that the local service is running and try again.`, 'OLLAMA_TIMEOUT', 504);
       if (error instanceof SyntaxError) throw new OllamaError('Ollama returned an unreadable response.', 'OLLAMA_BAD_RESPONSE', 502);
       console.error('[forkcast-ollama-transport-error]', JSON.stringify({
@@ -274,7 +278,7 @@ export class OllamaClient {
     } catch (error) { return { ok: false, ...status, error: error.message }; }
   }
 
-  async chatJSON(prompt, { signal, schema, numPredict, onRetry, onResponse, onTelemetry, correlationId, runId, runNumber, segmentId, stage = 'agent', phase = 'initial' } = {}) {
+  async chatJSON(prompt, { signal, schema, numPredict, onRetry, onResponse, onRequestStart, onTelemetry, correlationId, runId, runNumber, segmentId, stage = 'agent', phase = 'initial' } = {}) {
     const settings = await this.settingsProvider();
     const initialPredict = numPredict ?? (settings.style === 'thorough' ? 2200 : settings.style === 'concise' ? 1200 : 1600);
     const baseTemperature = settings.style === 'thorough' ? 0.35 : settings.style === 'concise' ? 0.5 : 0.65;
@@ -287,7 +291,11 @@ export class OllamaClient {
         : retryPredict(initialPredict, previousFailure?.code, stage, phase);
       const retryableTransportError = new Set(['OLLAMA_BAD_RESPONSE']);
       let response;
-      const requestStarted = performance.now();
+      let requestStarted = null;
+      const onDispatch = () => {
+        requestStarted = performance.now();
+        reportTelemetry(onRequestStart, { startedAt: new Date().toISOString(), attemptNumber: attempt + 1, model: settings.model, phase });
+      };
       try {
         response = await this.request('/api/chat', {
           method: 'POST',
@@ -306,9 +314,9 @@ export class OllamaClient {
             },
           }),
           signal,
-        }, { timeoutMs: settings.timeoutMs, signal });
+        }, { timeoutMs: settings.timeoutMs, signal, onDispatch });
       } catch (error) {
-        const requestDurationMs = Math.max(0, performance.now() - requestStarted);
+        const requestDurationMs = requestStarted === null ? null : Math.max(0, performance.now() - requestStarted);
         reportTelemetry(onTelemetry, {
           timestamp: new Date().toISOString(), runId, runNumber, segmentId,
           stage, phase, attemptNumber: attempt + 1, num_predict: requestedNumPredict, requestDurationMs,
@@ -331,7 +339,8 @@ export class OllamaClient {
         }
         throw error;
       }
-      const requestDurationMs = Math.max(0, performance.now() - requestStarted);
+      const requestDurationMs = requestStarted === null ? null : Math.max(0, performance.now() - requestStarted);
+      const timestamp = new Date().toISOString();
       const promptEvalCount = metric(response?.prompt_eval_count);
       const evalCount = metric(response?.eval_count);
       const promptEvalDuration = metric(response?.prompt_eval_duration);
@@ -339,19 +348,19 @@ export class OllamaClient {
       const tps = evalCount !== null && evalDuration !== null && evalDuration > 0
         ? evalCount * 1_000_000_000 / evalDuration
         : null;
+      const parsed = responseObject(response);
+      const failureCode = response?.done_reason === 'length'
+        ? 'OLLAMA_TRUNCATED'
+        : parsed.ok ? null : parsed.code;
       reportTelemetry(onTelemetry, {
-        timestamp: new Date().toISOString(), runId, runNumber, segmentId,
+        timestamp, runId, runNumber, segmentId,
         stage, phase, attemptNumber: attempt + 1, num_predict: requestedNumPredict, requestDurationMs,
         prompt_eval_count: promptEvalCount, eval_count: evalCount,
         prompt_eval_duration: promptEvalDuration, eval_duration: evalDuration,
         load_duration: metric(response?.load_duration), total_duration: metric(response?.total_duration),
         done_reason: typeof response?.done_reason === 'string' ? response.done_reason.slice(0, 40) : null,
-        tokensPerSecond: tps, errorCode: null,
+        tokensPerSecond: tps, errorCode: failureCode,
       });
-      const parsed = responseObject(response);
-      const failureCode = response?.done_reason === 'length'
-        ? 'OLLAMA_TRUNCATED'
-        : parsed.ok ? null : parsed.code;
       if (failureCode) {
         logParseFailure({
           correlationId, runId, runNumber, segmentId, stage, phase, attemptNumber: attempt + 1, model: settings.model,

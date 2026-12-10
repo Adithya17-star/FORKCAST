@@ -20,7 +20,9 @@ The client uses Vite's development proxy in `npm run dev`. In production, Expres
 
 ## Decision lifecycle
 
-`POST /api/decisions` validates and saves an initial record before starting a background job. The orchestrator performs bounded external research through SearXNG when configured and available, then sends six sequential non-streaming `POST /api/chat` requests to the selected Ollama model. Each stage emits progress, validates the returned JSON shape and references, and saves the actual output. If a parsed response has a structural issue, the same agent gets one constrained repair attempt; unresolved invalid output stops the run. A failed or cancelled call keeps previously completed outputs.
+`POST /api/decisions` validates and saves an initial record before starting a background job. The orchestrator performs bounded external research through SearXNG when configured and available, then executes six sequential stages through non-streaming `POST /api/chat` calls to the selected Ollama model. A stage can contain multiple logical components, and each component can need a bounded retry or semantic repair. Each stage emits progress, validates the returned JSON shape and references, and saves the actual output. A failed or cancelled call keeps previously completed outputs.
+
+Inference metrics are separate from the decision store. The backend serializes and coalesces versioned sidecar snapshots, replaces them atomically, and retains up to 32 runs. Provider measurements are collected at actual HTTP dispatch and response handling. Stage and component wall times are measured by the orchestrator. The existing single-server ownership of the data directory applies to both stores. On restart the telemetry store marks unfinished measurements interrupted without guessing an end time. The loopback performance endpoint reads retained metrics without changing decision records.
 
 1. **Strategist** creates 2–4 options and an initial recommendation.
 2. **Analyst** compares each option and lists risks, assumptions, and unknowns.

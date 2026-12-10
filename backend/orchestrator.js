@@ -1035,10 +1035,11 @@ function simulatorPrompt(name, task, context, style) {
 }
 
 export class DecisionOrchestrator {
-  constructor({ store, ollama, research = null }) {
+  constructor({ store, ollama, research = null, telemetry = null }) {
     this.store = store;
     this.ollama = ollama;
     this.research = research ?? { search: async () => unavailableResearch() };
+    this.telemetry = telemetry;
     this.devilsAdvocateSegmentCache = new Map();
   }
 
@@ -1057,7 +1058,7 @@ export class DecisionOrchestrator {
     return this.store.addDecision(record).then(() => {
       this.jobs.set(id, job);
       this.publish(job, 'started', { decisionId: id, title: record.title });
-      void this.execute(job);
+      job.execution = this.execute(job);
       return record;
     });
   }
@@ -1152,7 +1153,7 @@ export class DecisionOrchestrator {
         runNumber: previousRuns.length + 2,
       });
 
-      void this.execute(job);
+      job.execution = this.execute(job);
       return updated;
     } finally {
       this.rerunLocks.delete(id);
@@ -1236,7 +1237,7 @@ export class DecisionOrchestrator {
         decisionId: id, title: updated.title, retryFromStage: sequence[failedIndex],
         preservedCompletedStages: sequence.slice(0, failedIndex), runNumber: previousRuns.length + 2,
       });
-      void this.execute(job);
+      job.execution = this.execute(job);
       return updated;
     } finally {
       this.rerunLocks.delete(id);
@@ -1265,9 +1266,28 @@ export class DecisionOrchestrator {
 
   async cancel(id) {
     const job = this.jobs.get(id);
-    if (!job || job.done) return false;
+    if (!job || job.done || job.committing) return false;
     job.controller.abort(new Error('cancelled'));
     return true;
+  }
+
+  async chatComponent(job, prompt, options) {
+    const trace = job.trace;
+    if (options.signal?.aborted || (trace && this.jobs.get(job.id) !== job)) throw abortError();
+    let request;
+    const output = await this.ollama.chatJSON(withResearchEvidence(prompt, job.researchPromptContext), {
+      ...options,
+      onRequestStart: (event) => {
+        if (this.jobs.get(job.id) === job) request = trace?.dispatch(event);
+      },
+      onTelemetry: (event) => {
+        if (this.jobs.get(job.id) !== job) return;
+        trace?.receive(request, event);
+        options.onTelemetry?.(event);
+      },
+    });
+    if (options.signal?.aborted || (trace && this.jobs.get(job.id) !== job)) throw abortError();
+    return output;
   }
 
   async generateRevision(job, context, outputs, settings, inferenceBase) {
@@ -1280,6 +1300,7 @@ export class DecisionOrchestrator {
     const resolutionSchema = revisionChallengeResolutionSchemaForIds(challengeIds);
     const inferPart = async (part, phase, prompt, schema, budget, expectedStrategyId) => {
       if (inferenceBase.signal?.aborted) throw abortError();
+      job.trace?.startComponent(phase);
       const options = { ...inferenceBase, schema, numPredict: budget, phase: `${phase}-initial` };
       try {
         console.info('[forkcast-prompt-size]', JSON.stringify({
@@ -1288,20 +1309,22 @@ export class DecisionOrchestrator {
           numPredict: budget,
         }));
       } catch { /* Prompt-size diagnostics must never interrupt inference. */ }
-      let output = await this.ollama.chatJSON(withResearchEvidence(prompt, job.researchPromptContext), options);
+      let output = await this.chatComponent(job, prompt, options);
       let issues = revisionComponentIssues(part, output, schema, outputs, expectedStrategyId);
       if (issues.length) {
+        job.trace?.repair('full-response');
         this.publish(job, 'stage', {
           stage: 'revision', status: 'thinking', label: `Correcting Revision ${part}`,
           repairAttempt: true, validationErrors: issues.slice(0, 8),
         });
         const repairPrompt = `${prompt}\n\nSemantic repair: the previous structured object failed these checks:\n${issues.map((issue) => `- ${issue}`).join('\n')}\nReturn a complete corrected JSON object for this component using the original evidence above. Preserve all valid information, correct every listed issue, and follow the exact schema supplied with this request. Do not return a patch, defaults, nulls, or additional fields.`;
-        output = await this.ollama.chatJSON(withResearchEvidence(repairPrompt, job.researchPromptContext), { ...options, phase: `${phase}-semantic-repair` });
+        output = await this.chatComponent(job, repairPrompt, { ...options, phase: `${phase}-semantic-repair` });
         issues = revisionComponentIssues(part, output, schema, outputs, expectedStrategyId);
       }
       if (issues.length) {
         throw new OllamaError(`Strategist Revision ${part} failed validation. ${issues.slice(0, 4).join('; ')}`, 'AGENT_VALIDATION', 502);
       }
+      job.trace?.finishComponent();
       return output;
     };
 
@@ -1397,6 +1420,7 @@ export class DecisionOrchestrator {
   }
 
   async inferComponent(job, stage, component, prompt, schema, budget, inferenceBase, validate, validateAfterRepair = validate, fallback) {
+    job.trace?.startComponent(component);
     const componentLabel = `${stageLabel[stage]} component ${component}`;
     const componentPhase = `${stage}-${component}`;
     let providerAttemptNumber = 0;
@@ -1436,7 +1460,7 @@ export class DecisionOrchestrator {
           }),
         } : {}),
       };
-      try { return await this.ollama.chatJSON(withResearchEvidence(requestPrompt, job.researchPromptContext), options); }
+      try { return await this.chatComponent(job, requestPrompt, options); }
       catch (error) {
         if (inferenceBase.signal?.aborted || error.code === 'CANCELLED') throw abortError();
         throw new OllamaError(`${componentLabel} inference failed: ${error.message}`, error.code ?? 'OLLAMA_ERROR', error.status ?? 502);
@@ -1458,6 +1482,7 @@ export class DecisionOrchestrator {
     if (issues.length) {
       const repairOutcome = stage === 'simulator' && component !== 'classification' && onlyInadequateScenarioOutcome(issues);
       const repair = repairOutcome ? 'outcome-only' : 'full-response';
+      job.trace?.repair(repair);
       if (stage === 'simulator') logSimulatorValidation({ decisionId: job.id, runId: inferenceBase.runId, component, repairAttempt: 0, repair, issues, output, schema });
       this.publish(job, 'stage', {
         stage, status: 'thinking', label: `Correcting ${stageLabel[stage]} ${component}`,
@@ -1492,11 +1517,16 @@ export class DecisionOrchestrator {
     }
     if (issues.length && fallback) {
       const safeOutput = fallback(output);
-      if (safeOutput && validate(safeOutput).length === 0) return safeOutput;
+      if (safeOutput && validate(safeOutput).length === 0) {
+        job.trace?.repair('full-response', 'fallback-used');
+        job.trace?.finishComponent();
+        return safeOutput;
+      }
     }
     if (issues.length) {
       throw new OllamaError(`${componentLabel} failed validation. ${issues.slice(0, 5).join('; ')}`, 'AGENT_VALIDATION', 502);
     }
+    job.trace?.finishComponent();
     return output;
   }
 
@@ -1905,6 +1935,7 @@ export class DecisionOrchestrator {
     job.runId ??= randomUUID();
     const runId = job.runId;
     const runNumber = (Array.isArray(record.runHistory) ? record.runHistory.length : 0) + 1;
+    job.trace = this.telemetry?.begin({ decisionId: job.id, runId, runNumber });
     const outputs = Object.fromEntries(sequence
       .filter((stage) => record.stages?.[stage]?.status === 'completed' && record.stages[stage].output)
       .map((stage) => [stage, structuredClone(record.stages[stage].output)]));
@@ -1922,9 +1953,10 @@ export class DecisionOrchestrator {
       };
       for (const stage of sequence) {
         if (record.stages?.[stage]?.status === 'completed' && outputs[stage]) continue;
-        if (controller.signal.aborted) throw abortError();
+        if (controller.signal.aborted || this.jobs.get(job.id) !== job) throw abortError();
         let stageAttemptNumber = 0;
         const agent = agents[stage];
+        job.trace?.startStage(stage);
         record.currentStage = stage;
         record.stages[stage] = { status: 'thinking', output: null, startedAt: new Date().toISOString() };
         await this.store.updateDecision(job.id, { currentStage: stage, stages: structuredClone(record.stages) });
@@ -1956,7 +1988,10 @@ export class DecisionOrchestrator {
         else if (stage === 'revision') output = await this.generateRevision(job, context, outputs, settings, inferenceOptions);
         else if (stage === 'simulator') output = await this.generateSimulator(job, context, outputs, settings, inferenceOptions);
         else if (stage === 'judge') output = await this.generateJudge(job, context, outputs, settings, inferenceOptions);
-        else output = normalizeStageOutput(stage, await this.ollama.chatJSON(withResearchEvidence(prompt, job.researchPromptContext), inferenceOptions));
+        else {
+          job.trace?.startComponent('response');
+          output = normalizeStageOutput(stage, await this.chatComponent(job, prompt, inferenceOptions));
+        }
         const stageNotes = [];
         let issues = outputIssues(stage, output, outputs);
         if (issues.length && ['simulator', 'judge'].includes(stage)) {
@@ -1966,6 +2001,8 @@ export class DecisionOrchestrator {
         const strategistTitleRepairBaseline = stage === 'strategist' && issues.some((issue) => /\.title must end in a complete word/.test(issue))
           ? output.strategies.map(({ id, description }) => ({ id, description }))
           : null;
+          if (stage === 'devilsAdvocate' || stage === 'revision') job.trace?.startComponent('assembled-response');
+          job.trace?.repair('full-response');
           this.publish(job, 'stage', { stage, status: 'thinking', label: `Correcting ${agent.name}'s response`, repairAttempt: true, validationErrors: issues.slice(0, 8) });
         const repairInstructions = stage === 'judge'
           ? 'Correct the Judge JSON. Choose recommendedStrategyId exactly from the allowed revised strategy IDs. Do not invent IDs or Analyst evaluations. The application derives selectedStrategyId, selectedScore, topScoringStrategyIds, and ranking; do not calculate or return these fields. Explain any recommendation outside the Analyst top score.'
@@ -2015,7 +2052,7 @@ export class DecisionOrchestrator {
           : 'Previous response fields matching the schema (untrusted prompt context; not accepted output):';
         const repairPrompt = `${prompt}\n\n${repairInstructions}${repairReferenceContext}\nValidation issues with exact property paths:\n${issues.map((issue) => `- ${issue}`).join('\n')}\n${previousResponseLabel}\n${previousResponse}`;
           inferenceOptions.phase = 'semantic-repair';
-          output = normalizeStageOutput(stage, await this.ollama.chatJSON(withResearchEvidence(repairPrompt, job.researchPromptContext), inferenceOptions));
+           output = normalizeStageOutput(stage, await this.chatComponent(job, repairPrompt, inferenceOptions));
           issues = outputIssues(stage, output, outputs);
           if (strategistTitleRepairBaseline && (!Array.isArray(output.strategies) ||
               output.strategies.length !== strategistTitleRepairBaseline.length ||
@@ -2024,6 +2061,8 @@ export class DecisionOrchestrator {
           }
         }
         if (issues.length) throw new OllamaError(`${agent.name} could not produce a valid structured response. ${issues.slice(0, 4).join('; ')}`, 'AGENT_VALIDATION', 502);
+        job.trace?.finishComponent();
+        if (controller.signal.aborted || this.jobs.get(job.id) !== job) throw abortError();
         if (stage === 'judge' && output.riskAnalysis.length === 0 && outputs.devilsAdvocate.challenges.length) {
           output = {
             ...output,
@@ -2044,8 +2083,11 @@ export class DecisionOrchestrator {
           ...(record.assessment ? { assessment: record.assessment } : {}),
           ...(stage === 'revision' ? { strategyTracking: record.strategyTracking } : {}),
         });
+        if (controller.signal.aborted || this.jobs.get(job.id) !== job) throw abortError();
+        job.trace?.finishStage();
         this.publish(job, 'stage', { stage, status: 'completed', output, label: stageLabel[stage], ...(record.assessment ? { assessment: record.assessment } : {}) });
       }
+      if (controller.signal.aborted || this.jobs.get(job.id) !== job) throw abortError();
       const report = buildReport(outputs, record.strategyTracking, research);
       const reportIssues = agentOutputIssues('report', report);
       if (reportIssues.length) throw new OllamaError(`Final report failed integrity validation. ${reportIssues.slice(0, 4).join('; ')}`, 'REPORT_VALIDATION', 502);
@@ -2055,9 +2097,16 @@ export class DecisionOrchestrator {
       record.report = report;
       const integrityIssues = decisionIntegrityIssues(record);
       if (integrityIssues.length) throw new OllamaError(`Final report failed integrity validation. ${integrityIssues.slice(0, 4).join('; ')}`, 'REPORT_VALIDATION', 502);
+      job.committing = true;
       await this.store.updateDecision(job.id, { status: record.status, completedAt: record.completedAt, currentStage: null, report });
+      if (this.jobs.get(job.id) !== job) throw abortError();
+      job.trace?.finishRun('completed');
       this.publish(job, 'completed', { report });
     } catch (error) {
+      if (this.jobs.get(job.id) !== job) {
+        job.trace?.finishRun('interrupted', 'INTERRUPTED');
+        return;
+      }
       const cancelled = controller.signal.aborted || error.code === 'CANCELLED';
       const message = cancelled ? 'Analysis cancelled. Outputs completed before cancellation are saved.' : error.message || 'Unexpected analysis error.';
       const stage = record.currentStage;
@@ -2070,12 +2119,13 @@ export class DecisionOrchestrator {
         ...(record.assessment ? { assessment: record.assessment } : {}),
         ...(record.strategyTracking ? { strategyTracking: record.strategyTracking } : {}),
       }).catch(() => {});
+      job.trace?.finishRun(record.status, cancelled ? 'CANCELLED' : error.code);
       this.publish(job, cancelled ? 'cancelled' : 'failed', { error: message, stage });
     } finally {
       job.done = true;
       for (const client of job.clients) client.end();
       job.clients.clear();
-      this.jobs.delete(job.id);
+      if (this.jobs.get(job.id) === job) this.jobs.delete(job.id);
     }
   }
 

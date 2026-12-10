@@ -1,15 +1,20 @@
+import { testStore } from './support/store.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { JsonStore } from '../backend/store.js';
 import { createApp } from '../backend/server.js';
+import { InferenceTelemetryStore } from '../backend/inference-telemetry.js';
 
 async function withApi(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'forkcast-api-'));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonStore(directory).init();
+  const telemetry = await new InferenceTelemetryStore(directory).init();
+  t.after(async () => {
+    await telemetry.flush();
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  const store = await testStore(directory).init();
   await store.updateSettings({ internalSecret: 'must-not-leak' });
   const orchestrator = {
     jobs: new Map(),
@@ -27,11 +32,11 @@ async function withApi(t) {
     status: async () => ({ connected: true, model: 'qwen3:4b', modelAvailable: true, models: [{ name: 'qwen3:4b', size: 100 }] }),
     testConnection: async () => ({ ok: true, connected: true, model: 'qwen3:4b', modelAvailable: true }),
   };
-  const server = createApp({ store, ollama, orchestrator }).listen(0, '127.0.0.1');
+  const server = createApp({ store, ollama, orchestrator, telemetry }).listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const base = `http://127.0.0.1:${server.address().port}/api`;
-  return { base, store };
+  return { base, store, telemetry };
 }
 
 test('API validates requests, exposes safe settings, and supports decision lifecycle endpoints', async (t) => {
@@ -43,6 +48,7 @@ test('API validates requests, exposes safe settings, and supports decision lifec
   const settings = await settingsResponse.json();
   assert.equal(settingsResponse.status, 200);
   assert.equal(settings.model, 'qwen3:4b');
+  assert.equal(settings.ollamaBaseUrl, 'http://127.0.0.1:11434');
   assert.equal(settings.timeoutMs, 300_000);
   assert.equal(JSON.stringify(settings).includes('must-not-leak'), false);
 
@@ -73,4 +79,23 @@ test('API validates requests, exposes safe settings, and supports decision lifec
 
   assert.equal((await fetch(`${base}/ollama/status`).then((r) => r.json())).connected, true);
   assert.equal((await fetch(`${base}/ollama/test`, { method: 'POST' }).then((r) => r.json())).ok, true);
+});
+
+test('performance endpoint returns only retained run summaries for existing decisions', async (t) => {
+  const { base, store, telemetry } = await withApi(t);
+  const time = new Date().toISOString();
+  await store.addDecision({
+    id: 'historical', title: 'Saved private title', question: 'Which plan fits?', status: 'completed', createdAt: time, updatedAt: time,
+  });
+  const url = `${base}/decisions/historical/performance`;
+  const before = await fetch(url);
+  assert.equal(before.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await before.json(), { runs: [] });
+  const run = telemetry.begin({ decisionId: 'historical', runId: 'fixture-rerun', runNumber: 2 });
+  run.finishRun('completed');
+  const summary = await fetch(url).then((r) => r.json());
+  assert.equal(summary.runs[0].runId, 'fixture-rerun');
+  assert.equal(summary.runs[0].status, 'completed');
+  assert.doesNotMatch(JSON.stringify(summary), /Saved private title|Which plan fits|inference-telemetry\.json/);
+  assert.equal((await fetch(`${base}/decisions/missing/performance`)).status, 404);
 });

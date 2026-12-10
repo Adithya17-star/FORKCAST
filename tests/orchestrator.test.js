@@ -1,12 +1,14 @@
+import { testStore } from './support/store.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { isValidStore, JsonStore } from '../backend/store.js';
+import { isValidStore } from '../backend/store.js';
 import { assembleDevilsAdvocateOutput, assembleJudgeOutput, assembleRevisionOutput, assembleSimulatorOutput, DecisionOrchestrator, devilsAdvocateSegmentBudget, normalizeJudgeScoreReview, stageOutputBudget } from '../backend/orchestrator.js';
 import { devilsAdvocateChallengeSchemaForStrategyIds, devilsAdvocateMetadataSchema, judgeConfidenceReasonsSchema, judgeSchemaForStrategyIds, judgeSummarySchema, outputSchemas, revisionChallengeResolutionSchemaForIds, revisionEvidenceMetadataSchema, revisionRecommendationMetadataSchemaForStrategyIds, revisionStrategySchemaForId } from '../backend/agents/schemas.js';
 import { OllamaClient, OllamaError } from '../backend/ollama.js';
+import { InferenceTelemetryStore } from '../backend/inference-telemetry.js';
 import { agentOutputIssues, decisionIntegrityIssues, judgeAlternativeScoreIssues, validateAgentOutput, workflowOutputIssues } from '../backend/validation.js';
 import { evaluateDecision } from '../backend/decision-integrity.js';
 import { analysisViewData, reportMarkdown } from '../src/api.js';
@@ -216,7 +218,7 @@ function outputForStage(options, values = outputs, judgeOutput = values[5]) {
 async function createStore(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'forkcast-orchestrator-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  return await new JsonStore(directory).init();
+  return await testStore(directory).init();
 }
 
 async function waitFor(job, timeout = 2000) {
@@ -651,6 +653,7 @@ test('invalid Simulator components are repaired then rejected without persisting
 
 test('Simulator repairs only an inadequate overview and preserves the validated scenario', async (t) => {
   const store = await createStore(t);
+  const telemetry = await new InferenceTelemetryStore(store.directory).init();
   const initial = { ...simulatorScenarioOutput('pessimistic'), outcome: 'Pessimistic scenario for consulting' };
   const repaired = 'Demand falls sharply.';
   const calls = [];
@@ -660,9 +663,10 @@ test('Simulator repairs only an inadequate overview and preserves the validated 
     if (options.phase === 'simulator-pessimistic-semantic-repair') return { outcome: repaired };
     return outputForStage(options);
   } };
-  const orchestrator = new DecisionOrchestrator({ store, ollama });
+  const orchestrator = new DecisionOrchestrator({ store, ollama, telemetry });
   const record = await orchestrator.start({ title: 'Repair the scenario overview', question: 'Which transition plan withstands uncertainty?' });
   await waitFor(orchestrator.jobs.get(record.id));
+  await telemetry.flush();
   const saved = await store.getDecision(record.id);
   assert.equal(saved.status, 'completed', saved.error);
   assert.deepEqual(calls.map(({ phase }) => phase), ['simulator-pessimistic-initial', 'simulator-pessimistic-semantic-repair']);
@@ -675,10 +679,16 @@ test('Simulator repairs only an inadequate overview and preserves the validated 
   assert.ok(!calls[1].prompt.includes(initial.outcome));
   assert.deepEqual(saved.report.scenarioAnalysis.scenarios[2], { ...initial, outcome: repaired });
   assert.equal(initial.outcome, 'Pessimistic scenario for consulting');
+  const [run] = telemetry.forDecision(record.id);
+  assert.equal(run.status, 'completed');
+  assert.equal(run.semanticRepairCount, 1);
+  const component = run.stages.find(({ stage }) => stage === 'simulator').components.at(-1);
+  assert.deepEqual([component.component, component.repairType, component.repairOutcome], ['pessimistic', 'outcome-only', 'succeeded']);
 });
 
 test('Simulator uses full repair when the overview and a strategy measurement both fail', async (t) => {
   const store = await createStore(t);
+  const telemetry = await new InferenceTelemetryStore(store.directory).init();
   const initial = simulatorScenarioOutput('pessimistic');
   initial.outcome = '';
   initial.strategyOutcomes[0].outcome = 'Late receipts reduce ending cash reserves to INR 130,000 by month six.';
@@ -688,15 +698,19 @@ test('Simulator uses full repair when the overview and a strategy measurement bo
     if (options.phase === 'simulator-pessimistic-initial') return initial;
     return outputForStage(options);
   } };
-  const orchestrator = new DecisionOrchestrator({ store, ollama });
+  const orchestrator = new DecisionOrchestrator({ store, ollama, telemetry });
   const record = await orchestrator.start({ title: 'Repair multiple scenario fields', question: 'Which transition plan withstands uncertainty?' });
   await waitFor(orchestrator.jobs.get(record.id));
+  await telemetry.flush();
   const saved = await store.getDecision(record.id);
   assert.equal(saved.status, 'completed', saved.error);
   assert.deepEqual(calls.map(({ phase }) => phase), ['simulator-pessimistic-initial', 'simulator-pessimistic-semantic-repair']);
   assert.deepEqual(calls[1].schema, calls[0].schema);
   assert.match(calls[1].prompt, /output\.outcome must not be empty/);
   assert.match(calls[1].prompt, /output\.strategyOutcomes\[0\]\.projections must reconcile/);
+  const [run] = telemetry.forDecision(record.id);
+  const component = run.stages.find(({ stage }) => stage === 'simulator').components.at(-1);
+  assert.deepEqual([component.component, component.repairType, component.repairOutcome], ['pessimistic', 'full-response', 'succeeded']);
 });
 
 test('a bad Simulator field repair is rejected without another attempt and diagnostics redact model text', async (t) => {
@@ -708,6 +722,7 @@ test('a bad Simulator field repair is rejected without another attempt and diagn
   };
   t.after(() => { console.warn = warn; });
   const store = await createStore(t);
+  const telemetry = await new InferenceTelemetryStore(store.directory).init();
   const initial = { ...simulatorScenarioOutput('pessimistic'), outcome: 'Pessimistic scenario for PRIVATE-DECISION-TEXT' };
   const phases = [];
   const ollama = { chatJSON: async (_prompt, options) => {
@@ -719,9 +734,10 @@ test('a bad Simulator field repair is rejected without another attempt and diagn
     }
     return outputForStage(options);
   } };
-  const orchestrator = new DecisionOrchestrator({ store, ollama });
+  const orchestrator = new DecisionOrchestrator({ store, ollama, telemetry });
   const record = await orchestrator.start({ title: 'Private fixture', question: 'PRIVATE-DECISION-CONTEXT' });
   await waitFor(orchestrator.jobs.get(record.id));
+  await telemetry.flush();
   const saved = await store.getDecision(record.id);
   assert.equal(saved.status, 'failed');
   assert.equal(saved.stages.simulator.output, null);
@@ -733,6 +749,13 @@ test('a bad Simulator field repair is rejected without another attempt and diagn
     [1, 'outcome-only', 'output.outcome', 'Unreconciled numerical claim', '[redacted]'],
   ]);
   assert.doesNotMatch(JSON.stringify(diagnostics), /PRIVATE-|130,000|Late receipts/);
+  const [run] = telemetry.forDecision(record.id);
+  assert.deepEqual(run.failedLocation, { stage: 'simulator', component: 'pessimistic' });
+  assert.equal(run.failureCategory, 'AGENT_VALIDATION');
+  assert.ok(run.endedAt && run.durationMs >= 0);
+  const component = run.stages.at(-1).components.at(-1);
+  assert.deepEqual([component.status, component.repairType, component.repairOutcome], ['failed', 'outcome-only', 'failed']);
+  assert.doesNotMatch(await fs.readFile(telemetry.file, 'utf8'), /PRIVATE-|130,000|Late receipts/);
 });
 
 test('Judge repairs selection of an option that fails a hard constraint and persists the assessment', async (t) => {
@@ -773,7 +796,7 @@ test('Judge repairs selection of an option that fails a hard constraint and pers
   const scenarioCalls = calls.filter(({ phase }) => /^simulator-(optimistic|realistic|pessimistic)-initial$/.test(phase));
   assert.equal(scenarioCalls.length, 3);
   assert.ok(scenarioCalls.every(({ numPredict }) => numPredict === 800));
-  const reloaded = await new JsonStore(store.directory).init();
+  const reloaded = await testStore(store.directory).init();
   assert.deepEqual((await reloaded.getDecision(record.id)).assessment, saved.assessment);
 });
 
@@ -841,7 +864,7 @@ test('semantic repairs stay bounded and corrected evidence reaches the persisted
   });
   const job = orchestrator.jobs.get(record.id);
   await waitFor(job);
-  const reopened = await new JsonStore(store.directory).init();
+  const reopened = await testStore(store.directory).init();
   const saved = await reopened.getDecision(record.id);
   assert.equal(saved?.status, 'completed', (await store.getDecision(record.id)).error);
   assert.equal(saved.integrityVersion, 6);
@@ -2216,11 +2239,12 @@ test('separate decisions pass independent revised-ID enums to initial and repair
 
 test('mocked Ollama HTTP envelope completes Judge with an allowed ID and private telemetry', async (t) => {
   const store = await createStore(t);
+  const metrics = await new InferenceTelemetryStore(store.directory).init();
   const requests = [];
   const judgeOutput = structuredClone(outputs[5]);
   judgeOutput.executiveSummary = 'Private note person@example.com token sk-test-secret must not enter diagnostics.';
   const ollama = createMockOllamaProvider([JSON.stringify(judgeOutput)], requests);
-  const orchestrator = new DecisionOrchestrator({ store, ollama });
+  const orchestrator = new DecisionOrchestrator({ store, ollama, telemetry: metrics });
   const originalInfo = console.info;
   const telemetry = [];
   console.info = (...args) => {
@@ -2232,6 +2256,7 @@ test('mocked Ollama HTTP envelope completes Judge with an allowed ID and private
     await waitFor(job);
     return { decision: await store.getDecision(record.id), publicEvents: job.events };
   }).finally(() => { console.info = originalInfo; });
+  await metrics.flush();
 
   assert.equal(result.decision.status, 'completed', result.decision.error);
   assert.equal(result.decision.report.recommendedStrategyId, 'option-a');
@@ -2251,6 +2276,11 @@ test('mocked Ollama HTTP envelope completes Judge with an allowed ID and private
     'revision-challenge-resolutions-initial',
   ]);
   assert.ok(telemetry.every((event) => event.prompt_eval_count === null && event.eval_count === null && event.tokensPerSecond === null));
+  const [recorded] = (await new InferenceTelemetryStore(store.directory).init()).forDecision(result.decision.id);
+  assert.deepEqual([recorded.status, recorded.logicalComponentCount, recorded.providerRequestCount], ['completed', 20, 20]);
+  assert.equal(recorded.accumulatedRequestMs.measuredRequests, 20);
+  assert.deepEqual(recorded.promptTokens, { total: null, measuredRequests: 0 });
+  assert.doesNotMatch(await fs.readFile(metrics.file, 'utf8'), /Private note|person@example\.com|sk-test-secret/);
   assert.doesNotMatch(JSON.stringify(telemetry), /Private note|person@example\.com|sk-test-secret|Sensitive founder/);
   assert.equal(requests.length, 20, 'two initial agents, four Devil\'s Advocate components, five Revision parts, four Simulator parts and seven Judge parts');
   const judgeRequest = requests.find((request) => request.format.properties.recommendedStrategyId?.enum && request.format.properties.overrideReason);
@@ -2478,23 +2508,66 @@ test('malformed agent output stops the run and retains a clear failure record', 
 
 test('cancellation stops an in-flight stage and preserves completed output', async (t) => {
   const store = await createStore(t);
+  const telemetry = await new InferenceTelemetryStore(store.directory).init();
   let calls = 0;
   const ollama = { chatJSON: async (_prompt, { signal }) => {
     calls += 1;
     if (calls === 1) return structuredClone(outputs[0]);
     return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
   } };
-  const orchestrator = new DecisionOrchestrator({ store, ollama });
+  const orchestrator = new DecisionOrchestrator({ store, ollama, telemetry });
   const record = await orchestrator.start({ title: 'Cancel run', question: 'Should we continue?' });
   const job = orchestrator.jobs.get(record.id);
   while (calls < 2) await new Promise((resolve) => setTimeout(resolve, 5));
   await orchestrator.cancel(record.id);
   await waitFor(job);
+  await telemetry.flush();
   const saved = await store.getDecision(record.id);
   assert.equal(saved.status, 'cancelled');
   assert.equal(saved.stages.strategist.status, 'completed');
   assert.equal(saved.stages.analyst.status, 'cancelled');
+  const [run] = telemetry.forDecision(record.id);
+  assert.equal(run.status, 'cancelled');
+  assert.equal(run.failureCategory, 'CANCELLED');
+  assert.deepEqual(run.failedLocation, { stage: 'analyst', component: 'response' });
+  assert.ok(run.endedAt && run.durationMs >= 0);
 });
+
+for (const status of ['cancelled', 'interrupted']) {
+  test(`a provider response arriving after a run is ${status} cannot publish completion`, async (t) => {
+    const store = await createStore(t);
+    const telemetry = await new InferenceTelemetryStore(store.directory).init();
+    let markStarted;
+    let sendReply;
+    const started = new Promise((resolve) => { markStarted = resolve; });
+    const reply = new Promise((resolve) => { sendReply = resolve; });
+    const ollama = new OllamaClient(() => store.getSettings(), async () => {
+      markStarted();
+      return reply;
+    });
+    const orchestrator = new DecisionOrchestrator({ store, ollama, telemetry });
+    const record = await orchestrator.start({ title: 'Cancel during inference', question: 'Should we continue?' });
+    const job = orchestrator.jobs.get(record.id);
+    await started;
+    assert.equal(telemetry.forDecision(record.id)[0].providerRequestCount, 1);
+    const replacement = { id: record.id };
+    if (status === 'cancelled') assert.equal(await orchestrator.cancel(record.id), true);
+    else orchestrator.jobs.set(record.id, replacement);
+    sendReply(new Response(JSON.stringify({ message: { content: JSON.stringify(outputs[0]) } })));
+    await waitFor(job);
+    await telemetry.flush();
+    assert.equal((await store.getDecision(record.id)).status, status === 'cancelled' ? 'cancelled' : 'running');
+    assert.ok(job.events.every(({ status, type }) => status !== 'completed' && type !== 'completed'));
+    const [run] = telemetry.forDecision(record.id);
+    const [request] = run.stages[0].components[0].requests;
+    assert.deepEqual([run.status, request.status, request.failureCategory], [status, status, status.toUpperCase()]);
+    if (status === 'cancelled') assert.ok(request.endedAt && request.durationMs >= 0);
+    else {
+      assert.equal(request.durationMs, null);
+      assert.equal(orchestrator.jobs.get(record.id), replacement);
+    }
+  });
+}
 
 test('Judge receives bounded external research evidence in every component prompt', async (t) => {
   const store = await createStore(t);
