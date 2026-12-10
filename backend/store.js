@@ -144,7 +144,7 @@ export class JsonStore {
     // Judge and report outputs. Historical records remain readable.
     if (current.status !== 'completed' &&
         updated.status === 'completed' &&
-        [3, 4, 5].includes(updated.integrityVersion)) {
+        [3, 4, 5, 6].includes(updated.integrityVersion)) {
       if (!validateAgentOutput('judge', updated.stages?.judge?.output) ||
           !validateAgentOutput('report', updated.report)) {
         throw new Error(

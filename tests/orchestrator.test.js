@@ -7,7 +7,7 @@ import { isValidStore, JsonStore } from '../backend/store.js';
 import { assembleDevilsAdvocateOutput, assembleJudgeOutput, assembleRevisionOutput, assembleSimulatorOutput, DecisionOrchestrator, devilsAdvocateSegmentBudget, normalizeJudgeScoreReview, stageOutputBudget } from '../backend/orchestrator.js';
 import { devilsAdvocateChallengeSchemaForStrategyIds, devilsAdvocateMetadataSchema, judgeConfidenceReasonsSchema, judgeSchemaForStrategyIds, judgeSummarySchema, outputSchemas, revisionChallengeResolutionSchemaForIds, revisionEvidenceMetadataSchema, revisionRecommendationMetadataSchemaForStrategyIds, revisionStrategySchemaForId } from '../backend/agents/schemas.js';
 import { OllamaClient, OllamaError } from '../backend/ollama.js';
-import { agentOutputIssues, judgeAlternativeScoreIssues, validateAgentOutput, workflowOutputIssues } from '../backend/validation.js';
+import { agentOutputIssues, decisionIntegrityIssues, judgeAlternativeScoreIssues, validateAgentOutput, workflowOutputIssues } from '../backend/validation.js';
 import { evaluateDecision } from '../backend/decision-integrity.js';
 import { analysisViewData, reportMarkdown } from '../src/api.js';
 
@@ -745,7 +745,7 @@ test('Judge repairs selection of an option that fails a hard constraint and pers
   }
   values[5].recommendedStrategyId = 'option-b';
   values[5].alternatives = [{ strategyId: 'option-a', whyNot: 'Its expected delivery falls beyond the limit.' }];
-  values[5].analystScoreReview.overrideReason = 'The lower-scoring path meets the delivery constraint under its stated assumptions.';
+  values[5].analystScoreReview.overrideReason = 'The shorter projected delivery justifies a pilot to verify the deadline.';
   values[5].agentDisagreements = ['strategist', 'analyst', 'revision', 'simulator'].map((stage) => ({
     stage, preferredStrategyIds: ['option-a'], resolution: 'The other option has a stronger fit but misses the deadline.',
   }));
@@ -844,7 +844,7 @@ test('semantic repairs stay bounded and corrected evidence reaches the persisted
   const reopened = await new JsonStore(store.directory).init();
   const saved = await reopened.getDecision(record.id);
   assert.equal(saved?.status, 'completed', (await store.getDecision(record.id)).error);
-  assert.equal(saved.integrityVersion, 5);
+  assert.equal(saved.integrityVersion, 6);
   assert.deepEqual(scenarioPhases, ['simulator-optimistic-initial', 'simulator-optimistic-semantic-repair', 'simulator-realistic-initial', 'simulator-realistic-semantic-repair', 'simulator-pessimistic-initial', 'simulator-pessimistic-semantic-repair']);
   const selected = saved.assessment.strategies[0];
   assert.equal(selected.compliance, 'unknown');
@@ -1979,7 +1979,7 @@ test('Judge score review is derived from the exact Analyst output before cross-s
   const stageOutputs = structuredClone(outputs);
   stageOutputs[5].analystScoreReview = {
     topScoringStrategyIds: ['option-b'], selectedStrategyId: 'option-b', selectedScore: 0,
-    overrideReason: '', ranking: [{ strategyId: 'option-b', score: 0, rank: 1 }],
+    overrideReason: 'This top-ranked option meets the cash reserve requirement.', ranking: [{ strategyId: 'option-b', score: 0, rank: 1 }],
   };
   const orchestrator = new DecisionOrchestrator({ store, ollama: { chatJSON: async (_prompt, options) => outputForStage(options, stageOutputs) } });
   const record = await orchestrator.start({ title: 'Normalize score review', question: 'Which option fits?' });
@@ -1991,6 +1991,89 @@ test('Judge score review is derived from the exact Analyst output before cross-s
     topScoringStrategyIds: ['option-a'], selectedStrategyId: 'option-a', selectedScore: 70,
     overrideReason: '', ranking: [{ strategyId: 'option-a', score: 70, rank: 1 }, { strategyId: 'option-b', score: 65, rank: 2 }],
   });
+  assert.equal(saved.report.analystScoreReview.overrideReason, '');
+  assert.doesNotMatch(reportMarkdown(saved), /Override reason:/);
+});
+
+test('Judge repairs an override claim and substitutes a requirement-linked verification for an unsafe action', async (t) => {
+  const store = await createStore(t);
+  const values = structuredClone(outputs);
+  const projection = {
+    metric: 'cash_reserve', unit: 'INR', month: 6, value: 190_000,
+    basis: 'Assumes existing clients renew and remit their last invoices after the review date.',
+  };
+  values[3].strategies[1].projections = [projection];
+  const realistic = values[4].scenarios.find(({ type }) => type === 'realistic');
+  realistic.strategyOutcomes[1].projections = [projection];
+  realistic.strategyOutcomes[1].earlyWarnings = ['Watch for overdue renewal invoices.'];
+  const judge = values[5];
+  judge.recommendedStrategyId = 'option-b';
+  judge.alternatives = [{ strategyId: 'option-a', whyNot: 'The alternative depends on an untested rollout channel.' }];
+  const validOverride = 'A staged rollout lets the team test demand before taking on overhead.';
+  judge.analystScoreReview.overrideReason = validOverride;
+  judge.agentDisagreements = ['strategist', 'analyst', 'revision', 'simulator'].map((stage) => ({
+    stage, preferredStrategyIds: ['option-a'], resolution: 'The earlier option prioritizes flexibility over testing demand.',
+  }));
+  const phases = [];
+  const ollama = { chatJSON: async (prompt, options) => {
+    const value = outputForStage(options, values);
+    if (options.phase.startsWith('judge-selection') || options.phase.startsWith('judge-actions')) phases.push(options.phase);
+    if (options.phase === 'judge-selection-initial') value.overrideReason = 'The realistic scenario meets the required cash reserve.';
+    if (options.phase.startsWith('judge-actions')) {
+      assert.deepEqual(options.schema.properties.actionPlan.items.properties.requirementId.enum, ['reserve']);
+      value.actionPlan = [
+        { timeframe: 'This week', action: 'Document when clients expect to pay.' },
+        { timeframe: 'Month six', action: 'Use INR 190,000 as the cash reserve target.', requirementId: 'reserve' },
+      ];
+    }
+    return value;
+  } };
+  const orchestrator = new DecisionOrchestrator({ store, ollama });
+  const record = await orchestrator.start({ title: 'Renewal timing', question: 'Which rollout is more flexible?', measures: {
+    requirements: [{ id: 'reserve', metric: 'cash_reserve', kind: 'hard', label: 'Ending reserve', operator: '>=', unit: 'INR', month: 6, value: 200_000 }],
+  } });
+  await waitFor(orchestrator.jobs.get(record.id));
+  const saved = await store.getDecision(record.id);
+  assert.equal(saved.status, 'completed', saved.error);
+  assert.deepEqual(phases, ['judge-selection-initial', 'judge-selection-semantic-repair', 'judge-actions-initial', 'judge-actions-semantic-repair']);
+  assert.equal(saved.assessment.noFullyCompliant, true);
+  assert.equal(saved.assessment.recommendation.status, 'conditional');
+  assert.equal(saved.report.analystScoreReview.overrideReason, validOverride);
+  assert.deepEqual(saved.report.requirementTargets[0], {
+    requirementId: 'reserve', metric: 'cash_reserve', kind: 'hard', label: 'Ending reserve', operator: '>=', unit: 'INR', month: 6,
+    target: 200_000, basis: 'realistic', status: 'violated', assessedValue: 190_000, difference: { kind: 'shortfall', value: 10_000 },
+  });
+  assert.equal(saved.report.actionPlan[0].action, 'Document when clients expect to pay.');
+  assert.equal(saved.report.actionPlan[1].requirementId, 'reserve');
+  assert.equal(saved.report.actionPlan[1].source, 'requirement_check');
+  assert.match(saved.report.actionPlan[1].action, /Verify the linked requirement/);
+  assert.deepEqual(decisionIntegrityIssues(saved), []);
+
+  const { judgePlan } = analysisViewData(saved);
+  const liveView = analysisViewData({ ...saved, report: null });
+  assert.deepEqual(liveView.judgePlan, judgePlan);
+  assert.equal(judgePlan.actions[1].target, judgePlan.targets[0]);
+  assert.ok(reportMarkdown(saved).includes(judgePlan.targets[0].text));
+  assert.match(reportMarkdown(saved), /Application verification step/);
+  assert.match(reportMarkdown(saved), /Model early warnings for the realistic scenario[\s\S]*Watch for overdue renewal invoices/);
+  assert.doesNotMatch(reportMarkdown(saved), /Use INR 190,000 as the cash reserve target/);
+
+  const altered = structuredClone(saved);
+  altered.report.actionPlan[1].action = 'Treat the projected amount as the required cash reserve.';
+  assert.ok(decisionIntegrityIssues(altered).some((issue) => issue.includes('must match the validated Judge output')));
+  for (const output of [altered.stages.judge.output, altered.report]) output.requirementTargets[0].target = 190_000;
+  assert.ok(decisionIntegrityIssues(altered).some((issue) => issue.includes('deterministic requirement checks')));
+
+  const historical = structuredClone(saved);
+  historical.integrityVersion = 5;
+  for (const output of [historical.stages.judge.output, historical.report]) {
+    delete output.requirementTargets;
+    output.actionPlan = [{ timeframe: 'Month six', action: 'Review the historical cash projection.' }];
+    output.analystScoreReview.overrideReason = 'The realistic scenario meets the required cash reserve.';
+  }
+  assert.deepEqual(decisionIntegrityIssues(historical), []);
+  assert.ok(isValidStore({ version: 1, settings: await store.getSettings(), decisions: [historical, saved] }));
+  assert.ok(reportMarkdown(historical).includes(historical.report.analystScoreReview.overrideReason));
 });
 
 test('Judge score normalization always derives the selected score from the matching Analyst evaluation', () => {

@@ -15,6 +15,35 @@ const estimateLabel = {
   unreconciled: 'Unreconciled scenario estimate',
 };
 
+export function judgePlanViewData(judge, simulation) {
+  const differences = {
+    shortfall: 'shortfall', surplus: 'surplus', excess: 'excess', headroom: 'headroom',
+  };
+  const targets = (judge?.requirementTargets ?? []).map((row) => {
+    const basis = { baseline: 'Supplied baseline', revision: 'Revised plan projection', realistic: 'Realistic scenario projection' }[row.basis];
+    const kind = row.difference?.kind;
+    const margin = !kind ? '' : kind === 'strict_boundary' ? ' · At the strict boundary'
+      : kind === 'at_target' ? ' · At the target'
+        : ` · ${row.basis === 'baseline' ? 'Measured' : 'Projected'} ${differences[kind]} ${quantity(row.difference.value, row.unit)}`;
+    return {
+      id: row.requirementId, status: row.status,
+      text: `${row.label} · ${row.kind === 'hard' ? 'Required target' : 'Objective target'} ${row.operator} ${quantity(row.target, row.unit)}${month(row.month)} · ${basis} ${quantity(row.assessedValue, row.unit)}${margin} · ${statuses[row.status]}`,
+    };
+  });
+  const targetsById = new Map(targets.map((row) => [row.id, row]));
+  const realistic = simulation?.scenarios?.find((scenario) => scenario.type === 'realistic');
+  const warnings = judge?.requirementTargets && realistic?.strategyOutcomes?.find((item) => item.strategyId === judge.recommendedStrategyId)?.earlyWarnings;
+  return {
+    targets,
+    actions: (judge?.actionPlan ?? []).map((item) => ({
+      ...item,
+      scheduleLabel: item.source === 'requirement_check' ? `${item.timeframe} · Application verification step` : item.timeframe,
+      target: targetsById.get(item.requirementId),
+    })),
+    earlyWarnings: visibleAgentItems(warnings || []),
+  };
+}
+
 function estimateLine(entry) {
   const label = entry.source === 'target' ? 'Target or requirement, excluded from compliance' : estimateLabel[entry.evidence] ?? 'Model estimate';
   return `${label} · ${metric(entry.metric)} · ${quantity(entry.value, entry.unit)}${month(entry.month)} — ${entry.basis}`;

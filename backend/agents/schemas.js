@@ -80,6 +80,21 @@ const judgeScoreReview = object({
   topScoringStrategyIds: stringList(6), selectedStrategyId: strategyId, selectedScore: numberScore,
   overrideReason: string(1600, 0), ranking: array(comparativeScore, 0, 6),
 }, ['topScoringStrategyIds', 'selectedStrategyId', 'selectedScore', 'overrideReason', 'ranking']);
+const actionPlanItem = object({
+  timeframe: string(80), action: string(1000), requirementId: metric,
+  source: { type: 'string', enum: ['requirement_check'] },
+}, ['requirementId', 'source']);
+const requirementTarget = object({
+  requirementId: metric, label: string(12000), metric, kind: { type: 'string', enum: ['hard', 'objective'] },
+  operator, unit: measurementFields.unit, month: measurementFields.month, target: quantity,
+  basis: { type: 'string', enum: ['baseline', 'revision', 'realistic'] },
+  status: { type: 'string', enum: ['unknown', 'violated', 'satisfied'] },
+  assessedValue: quantity,
+  difference: object({
+    kind: { type: 'string', enum: ['shortfall', 'surplus', 'excess', 'headroom', 'strict_boundary', 'at_target'] },
+    value: { type: 'number', minimum: 0, maximum: 2e12 },
+  }),
+}, ['month', 'assessedValue', 'difference']);
 const agentDisagreement = object({
   stage: { type: 'string', enum: ['strategist', 'analyst', 'revision', 'simulator'] },
   preferredStrategyIds: stringList(6), resolution: string(1600),
@@ -100,7 +115,8 @@ const judgeProperties = {
   confidence: object({ level: { type: 'string', enum: ['low', 'medium', 'high'] }, score: confidenceScore, rationale: string() }),
   reasons: stringList(), alternatives: array(object({ strategyId, whyNot: string() }), 0, 6),
   riskAnalysis: array(object({ risk: string(), severity: { type: 'string', enum: ['low', 'medium', 'high', 'unspecified'] }, mitigation: string() }), 0, 12),
-  assumptions: stringList(), uncertainties: stringList(), actionPlan: array(object({ timeframe: string(80), action: string(1000) }), 1, 12),
+  assumptions: stringList(), uncertainties: stringList(), actionPlan: array(actionPlanItem, 1, 12),
+  requirementTargets: { type: 'array', items: requirementTarget },
   analystScoreReview: judgeScoreReview,
   agentDisagreements: array(agentDisagreement, 0, 4),
 };
@@ -159,8 +175,8 @@ export const outputSchemas = {
     challengeResolutions: array(challengeResolution, 0, 12),
   }, ['challengeResolutions']),
   simulator: simulatorSchema,
-  judge: object(judgeProperties, ['analystScoreReview', 'agentDisagreements']),
-  report: object(reportProperties, ['analystScoreReview', 'agentDisagreements', ...reportOnlyFields]),
+  judge: object(judgeProperties, ['analystScoreReview', 'agentDisagreements', 'requirementTargets']),
+  report: object(reportProperties, ['analystScoreReview', 'agentDisagreements', 'requirementTargets', ...reportOnlyFields]),
 };
 
 export function judgeSchemaForStrategyIds(strategyIds) {
@@ -355,8 +371,14 @@ export function judgeAssumptionsSchema() {
   return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
 }
 
-export function judgeActionPlanSchema() {
-  return { type: 'object', properties: { actionPlan: structuredClone(outputSchemas.judge.properties.actionPlan) }, required: ['actionPlan'], additionalProperties: false };
+export function judgeActionPlanSchema(requirementIds = []) {
+  const actionPlan = structuredClone(outputSchemas.judge.properties.actionPlan);
+  delete actionPlan.items.properties.source;
+  if (requirementIds.length) {
+    actionPlan.items.properties.requirementId.enum = requirementIds;
+    actionPlan.maxItems = 3;
+  } else delete actionPlan.items.properties.requirementId;
+  return object({ actionPlan });
 }
 
 export function judgeDisagreementsSchemaForStrategyIds(strategyIds, candidateStages) {

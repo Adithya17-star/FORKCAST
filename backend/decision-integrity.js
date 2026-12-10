@@ -123,7 +123,7 @@ function challengeEvidence(outputs, measures, add) {
 }
 
 export function evaluateDecision(input, outputs = {}) {
-  const refined = input.integrityVersion === 5;
+  const refined = input.integrityVersion >= 5;
   const measures = decisionMeasures(input);
   const findings = [];
   const add = (stage, code, message, strategyIds = []) => {

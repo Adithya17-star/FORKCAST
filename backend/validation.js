@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { decisionMeasuresSchema, outputSchemas } from './agents/schemas.js';
 import { eligibleRecommendationIds, evaluateDecision, judgeComplianceIssues } from './decision-integrity.js';
+import { judgeActionIssues, judgeRequirementNarrativeIssues, judgeRequirementTargets } from './judge-requirements.js';
 import { measureKey } from './decision-measures.js';
 
 const text = (value, max = 4000) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
@@ -89,6 +90,8 @@ function schemaIssues(schema, value, field = 'output') {
 }
 
 function placeholderIssues(value, field = 'output', issues = []) {
+  // Typed requirement identifiers and labels come from the user's structured inputs.
+  if (field === 'output.requirementTargets' || /^output\.actionPlan\[\d+\]\.requirementId$/.test(field)) return issues;
   if (typeof value === 'string') {
     const normalized = value.replace(/\p{Cf}/gu, '').trim();
 
@@ -593,7 +596,7 @@ export function workflowOutputIssues(stage, output, previous = {}, { allowLegacy
 /** Strict integrity checks for new records; legacy records remain readable without migration. */
 export function decisionIntegrityIssues(record, options = {}) {
   if (record.integrityVersion === undefined) return [];
-  if (![2, 3, 4, 5].includes(record.integrityVersion)) return ['Unsupported decision integrity version.'];
+  if (![2, 3, 4, 5, 6].includes(record.integrityVersion)) return ['Unsupported decision integrity version.'];
   const issues = [];
   const sequence = ['strategist', 'analyst', 'devilsAdvocate', 'revision', 'simulator', 'judge'];
   const outputs = {};
@@ -611,9 +614,12 @@ export function decisionIntegrityIssues(record, options = {}) {
     if (outputs.judge && (!eligibleRecommendationIds(expected).includes(outputs.judge.recommendedStrategyId) || judgeComplianceIssues(outputs.judge, expected, outputs.judge.recommendedStrategyId).length)) {
       issues.push('Judge recommendation must respect the hard constraint assessment.');
     }
-    if (record.integrityVersion === 5) {
+    if (record.integrityVersion >= 5) {
       for (const scenario of outputs.simulator?.scenarios ?? []) issues.push(...scenarioDetailIssues(scenario, outputs.revision?.strategies ?? []));
       if (outputs.judge && outputs.analyst) issues.push(...judgeAlternativeScoreIssues(outputs.judge.alternatives, outputs.judge.recommendedStrategyId, outputs.analyst));
+    }
+    if (record.integrityVersion >= 6 && outputs.judge && outputs.analyst) {
+      issues.push(...authoritativeJudgeIssues(outputs.judge, expected, outputs.analyst));
     }
   }
   if (record.stages?.revision?.status === 'completed') {
@@ -657,4 +663,19 @@ export function decisionIntegrityIssues(record, options = {}) {
     }
   }
   return [...new Set(issues)].slice(0, 30);
+}
+
+export function authoritativeJudgeIssues(output, assessment, analyst) {
+  const targets = judgeRequirementTargets(assessment, output.recommendedStrategyId);
+  const leaders = scoreLeaderIds(analyst);
+  return [
+    ...(leaders.includes(output.recommendedStrategyId) && output.analystScoreReview?.overrideReason?.trim()
+      ? ['Judge must leave the override reason empty for any Analyst top scorer.'] : []),
+    ...(!isDeepStrictEqual(output.requirementTargets, targets)
+      ? ['Judge action targets must match the deterministic requirement checks for the selected strategy.'] : []),
+    ...(targets.length && !output.actionPlan?.some((item) => item.requirementId)
+      ? ['Judge action plan must reference a recorded requirement.'] : []),
+    ...judgeRequirementNarrativeIssues(output, assessment.requirements),
+    ...judgeActionIssues(output.actionPlan ?? [], targets),
+  ];
 }
