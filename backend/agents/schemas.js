@@ -19,6 +19,11 @@ const measurementFields = {
 const operator = { type: 'string', enum: ['>=', '>', '<=', '<', '='] };
 const measurement = object(measurementFields, ['month']);
 const projection = object({ ...measurementFields, basis: string(300) }, ['month']);
+const cashFields = ['cashReceipts', 'additionalExpenses', 'fundingReceived', 'debtProceeds', 'debtRepayments', 'recognizedRevenue'];
+const cashFlows = array(object({
+  month: measurementFields.month, unit: measurementFields.unit, basis: string(300, 12),
+  ...Object.fromEntries(cashFields.map((field) => [field, { ...quantity, minimum: 0 }])),
+}, cashFields), 0, 8);
 const calculation = object({
   operation: { type: 'string', enum: ['add', 'subtract', 'multiply', 'divide'] },
   operands: array(quantity, 2, 2), result: quantity, unit: measurementFields.unit,
@@ -41,6 +46,8 @@ const strategy = {
     id: { ...strategyId, pattern: '^[a-zA-Z0-9_-]+$' },
     title: string(160), description: string(1200), rationale: string(1200), tradeoffs: stringList(),
     projections: array(projection, 0, 8),
+    cashFlows,
+    activities: array(string(90, 3), 0, 4),
   }),
   required: ['id', 'title', 'description', 'rationale'],
 };
@@ -64,7 +71,14 @@ const challengeResolution = object({
 const strategyOutcome = object({
   strategyId, outcome: string(1800), assumptions: stringList(), consequences: stringList(), earlyWarnings: stringList(),
   projections: array(scenarioProjection, 0, 8),
-}, ['projections']);
+  cashFlows,
+  risks: array(string(240), 1, 3),
+  sharedActivities: array(object({ strategyId, activity: string(160), relationship: string(320, 20) }), 0, 4),
+  unchangedProjections: array(object({
+    metric, unit: measurementFields.unit, month: measurementFields.month,
+    assumptionIndex: { type: 'integer', minimum: 0, maximum: 11 }, explanation: string(360, 20),
+  }, ['month']), 0, 8),
+}, ['projections', 'cashFlows', 'risks', 'sharedActivities', 'unchangedProjections']);
 const scenario = object({
   type: { type: 'string', enum: ['optimistic', 'realistic', 'pessimistic'] }, outcome: string(1800),
   assumptions: stringList(), consequences: stringList(), earlyWarnings: stringList(),
@@ -157,7 +171,8 @@ export const outputSchemas = {
       strategyId, strengths: stringList(), opportunities: stringList(), risks: stringList(),
       assumptions: stringList(), unknowns: stringList(), score: numberScore,
       projections: array(projection, 0, 8),
-    }, ['projections']), 2, 6),
+      cashFlows,
+    }, ['projections', 'cashFlows']), 2, 6),
     keyUnknowns: stringList(), comparisons: stringList(),
     numericalComparisons: array(object({
       leftStrategyId: strategyId, rightStrategyId: strategyId, metric, operator,

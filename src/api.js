@@ -59,6 +59,14 @@ export function strategyName(record, id) {
   return strategy?.title ?? id ?? 'Unspecified';
 }
 
+export function scenarioEvidence(record, outcome) {
+  return [
+    ...(outcome?.risks ?? []).map((text) => `Risk · ${text}`),
+    ...(outcome?.sharedActivities ?? []).map((item) => `Shared activity with ${strategyName(record, item.strategyId)} · ${item.activity}. ${item.relationship}`),
+    ...(outcome?.unchangedProjections ?? []).map((item) => `Unchanged ${item.metric.replaceAll('_', ' ')}${item.month ? ` at month ${item.month}` : ''} · ${item.explanation}`),
+  ];
+}
+
 export function analysisViewData(record) {
   const report = record?.report ?? {};
   const originalStrategies = report.originalStrategies ?? record?.stages?.strategist?.output?.strategies ?? [];
@@ -95,7 +103,13 @@ export function reportMarkdown(record) {
   const scoreRows = analysis.comparativeScores.map((item) => `- **Rank ${item.rank ?? '—'} · ${strategyName(record, item.strategyId)} (${item.strategyId}):** ${item.score}/100`).join('\n') || '- No comparative scores recorded.';
   const scenarioText = analysis.scenarios.map((scenario) => {
     const outcomes = scenario.strategyOutcomes?.length
-      ? scenario.strategyOutcomes.map((outcome) => `- **${strategyName(record, outcome.strategyId)} (${outcome.strategyId}):** ${outcome.outcome}\n  - Assumptions: ${outcome.assumptions.join('; ')}\n  - Consequences: ${outcome.consequences.join('; ')}\n  - Early warnings: ${outcome.earlyWarnings.join('; ')}`).join('\n')
+      ? scenario.strategyOutcomes.map((outcome) => [
+        `- **${strategyName(record, outcome.strategyId)} (${outcome.strategyId}):** ${outcome.outcome}`,
+        `  - Assumptions: ${outcome.assumptions.join('; ')}`,
+        `  - Consequences: ${outcome.consequences.join('; ')}`,
+        `  - Early warnings: ${outcome.earlyWarnings.join('; ')}`,
+        ...scenarioEvidence(record, outcome).map((line) => `  - ${line}`),
+      ].join('\n')).join('\n')
       : `- ${scenario.outcome}\n- Assumptions: ${scenario.assumptions.join('; ')}\n- Consequences: ${scenario.consequences.join('; ')}\n- Early warnings: ${scenario.earlyWarnings.join('; ')}`;
     return `### ${scenario.type[0].toUpperCase()}${scenario.type.slice(1)}\n\n${outcomes}`;
   }).join('\n\n');

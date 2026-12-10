@@ -1,3 +1,5 @@
+import { canonicalMetric, canonicalUnit, normalizedCurrencyValues, normalizedFinancialMeasurement, normalizedMonth, requirementClauses, requirementOperator } from './requirement-normalization.js';
+
 const numberWords = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'];
 const monthNumber = `(?:[1-9]\\d{0,2}|${numberWords.slice(1).join('|')})`;
 const currency = '(?:INR|USD|EUR|GBP|₹|\\$|€|£)';
@@ -12,21 +14,24 @@ const validMonth = (value) => Number.isInteger(value) && value > 0 && value <= 6
 export const measureKey = ({ metric, unit, month }) => JSON.stringify([metric, unit, month ?? null]);
 export const metricLabel = (metric) => metric.replaceAll('_', ' ');
 
-export function currencyValues(line) {
+export function currencyValues(line, normalized = false) {
+  if (normalized) return normalizedCurrencyValues(line);
   return [...line.matchAll(money)].map(([, prefix, first, second, suffix]) => ({
     unit: ({ '₹': 'INR', '€': 'EUR', '£': 'GBP' })[prefix || suffix] ?? (prefix || suffix).toUpperCase(),
     value: Number((first || second).replaceAll(',', '')),
   })).filter(({ unit, value }) => unit !== '$' && Number.isFinite(value) && Math.abs(value) <= 1e12);
 }
 
-export function asOfMonth(line) {
+export function asOfMonth(line, normalized = false) {
+  if (normalized) return normalizedMonth(line);
   const matches = [...line.matchAll(new RegExp(`\\bmonth\\s+(${monthNumber})\\b|\\b(?:after|at the end of)\\s+(${monthNumber})\\s+months?\\b`, 'gi'))];
   const values = [...new Set(matches.map(([, ordinal, elapsed]) => monthValue(ordinal || elapsed)))];
   return values.length === 1 && validMonth(values[0]) ? values[0] : undefined;
 }
 
 /** Read only bounded financial expressions. Ambiguous units, periods and ranges stay unparsed. */
-export function financialMeasurement(line, horizon) {
+export function financialMeasurement(line, horizon, normalized = false) {
+  if (normalized) return normalizedFinancialMeasurement(line, horizon);
   const cash = cashLabel.test(line);
   const revenue = revenueLabel.test(line);
   if (cash === revenue || /\b(?:between|range|or|approximately|roughly|about)\b|\d\s*[-–]\s*\d/i.test(line)) return null;
@@ -38,7 +43,7 @@ export function financialMeasurement(line, horizon) {
   return { metric: cash ? 'cash_reserve' : 'monthly_revenue', ...values[0], ...(month ? { month } : {}) };
 }
 
-export function financialFacts(input) {
+export function financialFacts(input, normalized = false) {
   const entries = [];
   for (const line of [...splitLines(input.context), ...splitLines(input.question)]) {
     const horizon = line.match(new RegExp(`^(?:[-*]\\s*)?(?:decision\\s+)?horizon\\s*:?\\s*(${monthNumber})\\s+months?\\.?$`, 'i'));
@@ -46,7 +51,7 @@ export function financialFacts(input) {
     const starting = /^(?:[-*]\s*)?starting\s+capital\b/i.test(line);
     const fixed = /^(?:[-*]\s*)?monthly\s+fixed\s+(?:operating\s+)?(?:expenses|costs)\b/i.test(line);
     if ((!starting && !fixed) || /\b(?:between|or|about|roughly|approximately)\b|\d\s*[-–]\s*\d/i.test(line)) continue;
-    const values = currencyValues(line);
+    const values = currencyValues(line, normalized);
     if (values.length === 1 && values[0].value >= 0) entries.push({
       metric: starting ? 'starting_capital' : 'monthly_fixed_expenses', ...values[0],
     });
@@ -59,10 +64,12 @@ function uniqueValue(entries) {
 }
 
 export function decisionMeasures(input) {
-  const facts = [...(input.measures?.facts ?? []), ...financialFacts(input)];
+  const normalize = input.integrityVersion >= 7;
+  const canonical = (item) => normalize ? { ...item, metric: canonicalMetric(item.metric), unit: canonicalUnit(item.unit) } : item;
+  const facts = [...(input.measures?.facts ?? []).map(canonical), ...financialFacts(input, normalize)];
   const horizon = uniqueValue(facts.filter((fact) => fact.metric === 'decision_horizon' && fact.unit === 'months' && fact.month === undefined))?.value;
   const validHorizon = validMonth(horizon) ? horizon : undefined;
-  const requirements = (input.measures?.requirements ?? []).map((item) => ({ ...item, scope: item.scope ?? 'strategy', source: 'supplied' }));
+  const requirements = (input.measures?.requirements ?? []).map((item) => ({ ...canonical(item), scope: item.scope ?? 'strategy', source: 'supplied' }));
   const unmeasured = [];
   const notes = [
     ...(input.constraints ?? []).map((label) => ({ label, kind: 'hard' })),
@@ -73,21 +80,30 @@ export function decisionMeasures(input) {
       return [];
     }),
   ];
-  for (const { label, kind } of notes) {
+  const clauses = normalize ? notes.flatMap(({ label, kind }) =>
+    requirementClauses(label).map((clause) => ({ label: clause, kind, original: label }))) : notes;
+  const retainWording = (item, wording) => {
+    if (normalize) item.originalWording = [...new Set([...(item.originalWording ?? []), wording])];
+  };
+  for (const { label, kind, original } of clauses) {
     const cleaned = label.replace(/^[-*]\s*/, '').replace(/\.$/, '').trim();
-    const measure = financialMeasurement(cleaned, validHorizon);
+    const measure = financialMeasurement(cleaned, validHorizon, normalize);
     const min = /\b(?:minimum|at least|no less than|target)\b/i.test(cleaned);
     const max = /\b(?:maximum|at most|no more than)\b/i.test(cleaned);
-    if (measure?.month && min !== max) {
-      const operator = min ? '>=' : '<=';
-      if (!requirements.some((item) => item.kind === kind && item.scope === 'strategy' && item.operator === operator && item.value === measure.value && measureKey(item) === measureKey(measure))) {
+    const operator = normalize ? requirementOperator(cleaned) : min !== max ? (min ? '>=' : '<=') : null;
+    if (measure?.month && operator) {
+      let existing = requirements.find((item) => item.kind === kind && item.scope === 'strategy' && item.operator === operator && item.value === measure.value && measureKey(item) === measureKey(measure));
+      if (!existing) {
         let index = requirements.length + 1;
         while (requirements.some((item) => item.id === `text_${index}`)) index += 1;
-        requirements.push({ ...measure, id: `text_${index}`, label: cleaned, operator, kind, scope: 'strategy', source: 'supplied' });
+        existing = { ...measure, id: `text_${index}`, label: cleaned, operator, kind, scope: 'strategy', source: 'supplied' };
+        requirements.push(existing);
       }
-    } else if (!requirements.some((item) => item.kind === kind && item.label.toLowerCase() === cleaned.toLowerCase()) &&
-        !unmeasured.some((item) => item.kind === kind && item.label === cleaned)) {
-      unmeasured.push({ label: cleaned, kind });
+      retainWording(existing, original);
+    } else if (normalize || !requirements.some((item) => item.kind === kind && item.label.toLowerCase() === cleaned.toLowerCase())) {
+      const existing = unmeasured.find((item) => item.kind === kind && item.label === cleaned);
+      if (!existing) unmeasured.push({ label: cleaned, kind });
+      if (normalize && original !== cleaned) retainWording(existing ?? unmeasured.at(-1), original);
     }
   }
   return { facts: [...new Map(facts.map((fact) => [JSON.stringify([measureKey(fact), fact.value]), { ...fact, source: 'supplied' }])).values()], requirements, unmeasured, horizon: validHorizon ?? null };

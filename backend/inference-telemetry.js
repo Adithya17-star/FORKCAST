@@ -11,8 +11,9 @@ const failures = new Set([
   'AGENT_VALIDATION', 'REPORT_VALIDATION', 'UNEXPECTED_ERROR',
 ]);
 const stops = new Set(['stop', 'length', 'tool_calls', 'load', 'unload']);
-const repairTypes = new Set(['outcome-only', 'full-response']);
+const repairTypes = new Set(['outcome-only', 'scenario-fields', 'full-response']);
 const repairOutcomes = new Set(['succeeded', 'failed', 'fallback-used', 'cancelled', 'interrupted']);
+const checkpointStatuses = new Set(['hit', 'miss', 'invalidated', 'unavailable']);
 const positive = (value) => Number.isFinite(value) && value >= 0 ? value : null;
 const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
 const iso = (value) => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value)) ? value : null;
@@ -48,6 +49,7 @@ function cleanRun(row) {
       components: item.components.slice(0, maxComponents).map((component) => ({
         ...timingFields(component), component: id(component.component),
         repairType: oneOf(repairTypes, component.repairType), repairOutcome: oneOf(repairOutcomes, component.repairOutcome),
+        ...(component.checkpointStatus ? { checkpointStatus: oneOf(checkpointStatuses, component.checkpointStatus) } : {}),
         requests: component.requests.slice(0, maxRequests).map(requestFields),
       })),
     })),
@@ -66,6 +68,11 @@ function counts(components) {
     providerRequestCount: requests.length,
     providerRetryCount: requests.filter((row) => row.attempt > 1).length,
     semanticRepairCount: components.filter((item) => item.repairType).length,
+    checkpointHits: components.filter((item) => item.checkpointStatus === 'hit').length,
+    checkpointMisses: components.filter((item) => item.checkpointStatus === 'miss').length,
+    checkpointInvalidations: components.filter((item) => item.checkpointStatus === 'invalidated').length,
+    checkpointUnavailable: components.filter((item) => item.checkpointStatus === 'unavailable').length,
+    avoidedProviderRequestsLowerBound: components.filter((item) => item.checkpointStatus === 'hit').length,
     accumulatedRequestMs: measured(requests, 'durationMs'),
     promptTokens: measured(requests, 'promptTokens'),
     generatedTokens: measured(requests, 'generatedTokens'),
@@ -153,6 +160,12 @@ class RunTelemetry {
     if (this.component?.status !== 'running') return;
     this.component.repairType = oneOf(repairTypes, type);
     this.component.repairOutcome = oneOf(repairOutcomes, outcome);
+    this.changed();
+  }
+
+  checkpoint(status) {
+    if (this.component?.status !== 'running' || !checkpointStatuses.has(status)) return;
+    this.component.checkpointStatus = status;
     this.changed();
   }
 

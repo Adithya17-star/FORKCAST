@@ -200,8 +200,8 @@ export class OllamaClient {
     });
   }
 
-  async request(path, options = {}, { timeoutMs, signal, onDispatch } = {}) {
-    const settings = await this.settingsProvider();
+  async request(path, options = {}, { timeoutMs, signal, onDispatch, settingsSnapshot } = {}) {
+    const settings = settingsSnapshot ?? await this.settingsProvider();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs ?? settings.timeoutMs ?? 120_000);
     const onAbort = () => controller.abort(signal.reason ?? new Error('cancelled'));
@@ -256,6 +256,17 @@ export class OllamaClient {
     }
   }
 
+  async modelDigest(settingsSnapshot, signal) {
+    try {
+      const result = await this.request('/api/tags', {}, { timeoutMs: 5000, signal, settingsSnapshot });
+      const matches = (result.models ?? []).filter((model) =>
+        canonicalModel(model.name ?? model.model ?? '') === canonicalModel(settingsSnapshot.model));
+      const digest = matches[0]?.digest;
+      return matches.length === 1 && typeof digest === 'string' && /^(?:sha256:)?[a-f0-9]{64}$/i.test(digest)
+        ? digest.toLowerCase().replace(/^sha256:/, '') : null;
+    } catch { return null; }
+  }
+
   async testConnection() {
     const status = await this.status();
     if (!status.connected) return { ok: false, ...status };
@@ -278,8 +289,8 @@ export class OllamaClient {
     } catch (error) { return { ok: false, ...status, error: error.message }; }
   }
 
-  async chatJSON(prompt, { signal, schema, numPredict, onRetry, onResponse, onRequestStart, onTelemetry, correlationId, runId, runNumber, segmentId, stage = 'agent', phase = 'initial' } = {}) {
-    const settings = await this.settingsProvider();
+  async chatJSON(prompt, { signal, schema, numPredict, onRetry, onResponse, onRequestStart, onTelemetry, correlationId, runId, runNumber, segmentId, settingsSnapshot, stage = 'agent', phase = 'initial' } = {}) {
+    const settings = settingsSnapshot ?? await this.settingsProvider();
     const initialPredict = numPredict ?? (settings.style === 'thorough' ? 2200 : settings.style === 'concise' ? 1200 : 1600);
     const baseTemperature = settings.style === 'thorough' ? 0.35 : settings.style === 'concise' ? 0.5 : 0.65;
     let previousFailure;
@@ -314,7 +325,7 @@ export class OllamaClient {
             },
           }),
           signal,
-        }, { timeoutMs: settings.timeoutMs, signal, onDispatch });
+        }, { timeoutMs: settings.timeoutMs, signal, onDispatch, settingsSnapshot: settings });
       } catch (error) {
         const requestDurationMs = requestStarted === null ? null : Math.max(0, performance.now() - requestStarted);
         reportTelemetry(onTelemetry, {

@@ -1,6 +1,7 @@
 import { asOfMonth, currencyValues, decisionMeasures, financialFacts, financialMeasurement, fixedCashBaseline, measureKey, metricLabel } from './decision-measures.js';
 import { checkArithmetic } from './decision-calculations.js';
 import { narrativeMeasurements, reconcileProjections } from './projection-evidence.js';
+import { reconcileCashFlow } from './cash-flow.js';
 
 const fits = (left, operator, right) => ({ '>=': left >= right, '>': left > right, '<=': left <= right, '<': left < right, '=': left === right })[operator];
 const sentences = (texts) => texts.filter(Boolean).flatMap((text) => text.split(/\n|;|(?<=[.!?])\s+|,\s+(?=[a-z])|\band\s+(?=(?:ending|cash|monthly)\b)/i));
@@ -88,11 +89,11 @@ function checkComparisons(analyst, strategies, estimates, requirements, add) {
   }
 }
 
-function challengeEvidence(outputs, measures, add) {
+function challengeEvidence(outputs, measures, add, normalized) {
   const resolutions = new Map((outputs.revision?.challengeResolutions ?? []).map((item) => [item.challengeId, item]));
   return (outputs.devilsAdvocate?.challenges ?? []).map((challenge) => {
     const resolution = resolutions.get(challenge.challengeId);
-    const cashClaim = financialMeasurement(challenge.failureCondition, measures.horizon);
+    const cashClaim = financialMeasurement(challenge.failureCondition, measures.horizon, normalized);
     let verifiedRebuttal = null;
     if (cashClaim?.metric === 'cash_reserve' && /\b(?:below|under|less than)\b/i.test(challenge.failureCondition)) {
       const baseline = fixedCashBaseline(measures, [cashClaim.month]);
@@ -105,7 +106,7 @@ function challengeEvidence(outputs, measures, add) {
         : 'This cash threshold lacks a matching fixed-cost baseline or documented net outflow.';
       if (comparable && fixedOnly && extra >= 0 && resolution?.disposition === 'rejected') verifiedRebuttal = explanation;
       else if (!comparable || !fixedOnly || extra >= 0) add('unverified_cash_stress', `${challenge.challengeId}: ${explanation} Treat it as a stress hypothesis.`, [challenge.strategyId]);
-    } else if (/\b(?:cash|capital|revenue|expenses|costs|outflow)\b/i.test(challenge.failureCondition) && currencyValues(challenge.failureCondition).length) {
+    } else if (/\b(?:cash|capital|revenue|expenses|costs|outflow)\b/i.test(challenge.failureCondition) && currencyValues(challenge.failureCondition, normalized).length) {
       add('unverified_financial_challenge', `${challenge.challengeId}: the financial failure claim needs a cash-flow or expenditure calculation tied to its amounts and time periods. Treat it as a stress hypothesis.`, [challenge.strategyId]);
     }
     // A revised plan and a model assertion can document mitigation work, but do not verify completion.
@@ -124,7 +125,9 @@ function challengeEvidence(outputs, measures, add) {
 
 export function evaluateDecision(input, outputs = {}) {
   const refined = input.integrityVersion >= 5;
+  const cashFlowIntegrity = input.integrityVersion >= 7;
   const measures = decisionMeasures(input);
+  const cashFlowByStage = new Map();
   const findings = [];
   const add = (stage, code, message, strategyIds = []) => {
     if (!findings.some((item) => item.stage === stage && item.message === message && JSON.stringify(item.strategyIds) === JSON.stringify(strategyIds))) {
@@ -135,8 +138,12 @@ export function evaluateDecision(input, outputs = {}) {
   const evaluations = new Map((outputs.analyst?.evaluations ?? []).map((item) => [item.strategyId, item]));
   const collect = (item, texts, stage, strategyId) => {
     if (!refined) return projections(item, texts, measures.horizon);
-    const { entries, findings: issues } = reconcileProjections(item?.projections, texts);
+    const { entries, findings: issues } = reconcileProjections(item?.projections, texts, cashFlowIntegrity);
     for (const issue of issues) add(stage, issue.code, issue.message, [strategyId]);
+    if (cashFlowIntegrity && item) {
+      const cashFlows = reconcileCashFlow({ ...measures, entries, rows: item.cashFlows }, (code, message) => add(stage, code, message, [strategyId]));
+      cashFlowByStage.set(`${stage}:${strategyId}`, cashFlows);
+    }
     return entries;
   };
   const originalEstimates = new Map(original.map((item) => {
@@ -148,7 +155,7 @@ export function evaluateDecision(input, outputs = {}) {
   const strategyRequirements = requirements.filter((item) => item.scope === 'strategy');
   for (const stage of ['strategist', 'revision']) {
     for (const claim of outputs[stage]?.knownFacts ?? []) {
-      for (const fact of financialFacts({ context: claim })) {
+      for (const fact of financialFacts({ context: claim }, cashFlowIntegrity)) {
         if (!measures.facts.some((item) => measureKey(item) === measureKey(fact) && item.value === fact.value)) {
           add(stage, 'unsupported_fact', `A model-stated ${metricLabel(fact.metric)} fact lacks a matching supplied value.`);
         }
@@ -159,7 +166,7 @@ export function evaluateDecision(input, outputs = {}) {
     requirementId: item.id, ...read(measures.facts, item),
   }));
   checkComparisons(outputs.analyst, original, originalEstimates, strategyRequirements, (...args) => add('analyst', ...args));
-  const challenges = challengeEvidence(outputs, measures, (code, message, ids) => add(code === 'unverified_resolution' ? 'revision' : 'devilsAdvocate', code, message, ids));
+  const challenges = challengeEvidence(outputs, measures, (code, message, ids) => add(code === 'unverified_resolution' ? 'revision' : 'devilsAdvocate', code, message, ids), cashFlowIntegrity);
   const calculations = refined ? (outputs.devilsAdvocate?.challenges ?? []).flatMap((challenge) => checkArithmetic(
     challenge.calculations,
     [challenge.weakness, challenge.failureCondition, challenge.counterargument, challenge.mitigation],
@@ -170,7 +177,7 @@ export function evaluateDecision(input, outputs = {}) {
     return { ...calculation, challengeId: challenge.challengeId, strategyId: challenge.strategyId };
   })) : [];
   if (refined) for (const scenario of outputs.simulator?.scenarios ?? []) {
-    if (narrativeMeasurements([scenario.outcome, ...(scenario.assumptions ?? []), ...(scenario.consequences ?? []), ...(scenario.earlyWarnings ?? [])]).length) {
+    if (narrativeMeasurements([scenario.outcome, ...(scenario.assumptions ?? []), ...(scenario.consequences ?? []), ...(scenario.earlyWarnings ?? [])], cashFlowIntegrity).length) {
       add('simulator', 'unlinked_scenario_measurement', `${scenario.type}: an overview measurement has no strategy ID. Use the strategy-specific estimates for comparison.`);
     }
   }
@@ -190,12 +197,15 @@ export function evaluateDecision(input, outputs = {}) {
     const scenarios = (outputs.simulator?.scenarios ?? []).flatMap((scenario) => {
       const outcome = scenario.strategyOutcomes?.find((item) => item.strategyId === strategyId);
       if (!outcome) return [];
-      const narrative = [outcome.outcome, ...outcome.consequences, ...(refined ? [...outcome.assumptions, ...outcome.earlyWarnings] : [])];
+      const narrative = [outcome.outcome, ...outcome.consequences, ...(refined ? [...outcome.assumptions, ...outcome.earlyWarnings] : []),
+        ...(cashFlowIntegrity ? outcome.risks ?? [] : [])];
       const { entries: scenarioEstimates, findings: scenarioFindings } = refined
-        ? reconcileProjections(outcome.projections, narrative)
+        ? reconcileProjections(outcome.projections, narrative, cashFlowIntegrity)
         : { entries: projections(outcome, narrative, measures.horizon), findings: [] };
       const flag = (code, message) => add('simulator', code, `${scenario.type}: ${message}`, [strategyId]);
       for (const issue of scenarioFindings) flag(issue.code, issue.message);
+      const cashFlows = cashFlowIntegrity
+        ? reconcileCashFlow({ ...measures, entries: scenarioEstimates, rows: outcome.cashFlows }, flag) : [];
       forecastIssues(scenarioEstimates, strategyRequirements, flag);
       const reconciliations = [];
       for (const estimate of scenarioEstimates) {
@@ -216,7 +226,10 @@ export function evaluateDecision(input, outputs = {}) {
           if (refined) estimate.evidence = 'unreconciled';
         }
       }
-      return { type: scenario.type, estimates: scenarioEstimates, reconciliations, checks: strategyRequirements.map((item) => ({ requirementId: item.id, ...read(scenarioEstimates, item) })) };
+      return {
+        type: scenario.type, estimates: scenarioEstimates, reconciliations, ...(cashFlows.length ? { cashFlows } : {}),
+        checks: strategyRequirements.map((item) => ({ requirementId: item.id, ...read(scenarioEstimates, item) })),
+      };
     });
     for (const risk of outputs.judge?.recommendedStrategyId === strategyId ? outputs.judge.riskAnalysis ?? [] : []) {
       for (const estimate of projections(null, [risk.risk], measures.horizon)) {
@@ -231,7 +244,8 @@ export function evaluateDecision(input, outputs = {}) {
     const compliance = hard.some((item) => item.status === 'violated') ? 'violated'
       : hard.some((item) => item.status === 'unknown') || unmeasured.some((item) => item.kind === 'hard') ? 'unknown'
         : hard.length ? 'satisfied' : 'not_applicable';
-    return { strategyId, estimates, checks, scenarios, compliance };
+    const cashFlows = cashFlowByStage.get(`${outputs.revision ? 'revision' : 'strategist'}:${strategyId}`);
+    return { strategyId, estimates, checks, scenarios, compliance, ...(cashFlows?.length ? { cashFlows } : {}) };
   });
   for (const exclusion of outputs.simulator?.excludedStrategies ?? []) {
     add('simulator', 'unsupported_exclusion', 'An exclusion from scenario coverage has no verified infeasibility evidence.', [exclusion.strategyId]);
@@ -258,7 +272,7 @@ export function evaluateDecision(input, outputs = {}) {
   const selectionBlockers = selected ? blockers(selected) : [];
   return {
     ...measures, fixedCash: fixedCashBaseline(measures), baselineChecks, strategies, findings, challenges,
-    ...(refined ? { version: 5, calculations } : {}),
+    ...(refined ? { version: cashFlowIntegrity ? 7 : 5, calculations } : {}),
     criticalUnknowns: outputs.analyst?.keyUnknowns ?? [], noFullyCompliant,
     recommendation: selected ? { strategyId: selected.strategyId, status: selectionBlockers.length ? 'conditional' : 'ready', blockers: selectionBlockers } : null,
   };
@@ -270,7 +284,7 @@ export function eligibleRecommendationIds(assessment) {
 }
 
 export function judgeComplianceIssues(output, assessment, strategyId) {
-  if (assessment.version === 5) return refinedJudgeIssues(output, assessment, strategyId);
+  if (assessment.version >= 5) return refinedJudgeIssues(output, assessment, strategyId);
   const strategy = assessment.strategies.find((item) => item.strategyId === strategyId);
   if (!strategy) return [];
   const phrases = sentences([output.executiveSummary, output.recommendation, ...(output.reasons ?? []), output.confidence?.rationale]);
@@ -287,7 +301,8 @@ export function judgeComplianceIssues(output, assessment, strategyId) {
 
 function refinedJudgeIssues(output, assessment, strategyId) {
   const decisionText = [output.executiveSummary, output.recommendation, ...(output.reasons ?? []), output.confidence?.rationale,
-    ...(output.riskAnalysis ?? []).flatMap(({ risk, mitigation }) => [risk, mitigation])];
+    ...(output.riskAnalysis ?? []).flatMap(({ risk, mitigation }) => [risk, mitigation]),
+    ...(assessment.version >= 7 ? [output.analystScoreReview?.overrideReason] : [])];
   const groups = [{ strategyId, texts: decisionText }, ...(output.alternatives ?? []).map((item) => ({ strategyId: item.strategyId, texts: [item.whyNot] }))];
   const issues = [];
   const caveat = /\b(?:if|unless|cannot|does not|neither|not fully|no fully|would need|only when|subject to|until|fails? to|unverified|unconfirmed|has yet to|needs? verification)\b/i;
@@ -310,16 +325,20 @@ function refinedJudgeIssues(output, assessment, strategyId) {
     const unsafe = sentences(texts).some((phrase) => {
       if (caveat.test(phrase)) return false;
       if (funding.test(phrase) && ['violated', 'unknown'].includes(strategy.compliance)) return true;
-      if (unsupportedStress && currencyValues(phrase).length &&
+      if (unsupportedStress && currencyValues(phrase, assessment.version >= 7).length &&
           /\b(?:cash shortfall|funding (?:gap|shortfall)|(?:cash|capital) (?:would be |is )?depleted|additional (?:cash|capital|funding))\b/i.test(phrase) &&
           !/\b(?:hypothesis|hypothetical|assuming|under the assumption)\b/i.test(phrase)) return true;
-      const claims = narrativeMeasurements([phrase]);
+      const claims = narrativeMeasurements([phrase], assessment.version >= 7);
+      const named = assessment.version >= 7 ? [...new Set(phrase.toLowerCase().match(/\b(?:optimistic|realistic|pessimistic)\b/g) ?? [])] : [];
+      const scenario = named.length === 1 ? strategy.scenarios.find(({ type }) => type === named[0]) : null;
+      if (named.length && claims.length && (!scenario || claims.some((claim) => !scenario.estimates.some((estimate) =>
+        estimate.evidence === 'supported' && estimate.value === claim.value && measureKey(estimate) === measureKey(claim))))) return true;
       if (modeled.test(phrase)) {
-        const estimates = [...strategy.estimates, ...strategy.scenarios.flatMap((scenario) => scenario.estimates)];
+        const estimates = scenario?.estimates ?? [...strategy.estimates, ...strategy.scenarios.flatMap((scenario) => scenario.estimates)];
         return claims.some((claim) => !estimates.some((estimate) => estimate.evidence === 'supported' &&
           estimate.value === claim.value && measureKey(estimate) === measureKey(claim)));
       }
-      const checks = [...strategy.checks, ...assessment.baselineChecks];
+      const checks = [...(scenario?.checks ?? strategy.checks), ...assessment.baselineChecks];
       const needsQualification = (metric) => checks.some((check) => check.status !== 'not_applicable' &&
         (check.status !== 'satisfied' || check.source === 'model_estimate') &&
         assessment.requirements.some((item) => item.id === check.requirementId && item.metric === metric));

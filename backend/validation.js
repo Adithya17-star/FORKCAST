@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { decisionMeasuresSchema, outputSchemas } from './agents/schemas.js';
 import { eligibleRecommendationIds, evaluateDecision, judgeComplianceIssues } from './decision-integrity.js';
 import { judgeActionIssues, judgeRequirementNarrativeIssues, judgeRequirementTargets } from './judge-requirements.js';
+import { completeDisagreement, scenarioComparisonInputs, scenarioConsistencyIssues } from './scenario-consistency.js';
 import { measureKey } from './decision-measures.js';
 
 const text = (value, max = 4000) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
@@ -596,7 +597,7 @@ export function workflowOutputIssues(stage, output, previous = {}, { allowLegacy
 /** Strict integrity checks for new records; legacy records remain readable without migration. */
 export function decisionIntegrityIssues(record, options = {}) {
   if (record.integrityVersion === undefined) return [];
-  if (![2, 3, 4, 5, 6].includes(record.integrityVersion)) return ['Unsupported decision integrity version.'];
+  if (![2, 3, 4, 5, 6, 7].includes(record.integrityVersion)) return ['Unsupported decision integrity version.'];
   const issues = [];
   const sequence = ['strategist', 'analyst', 'devilsAdvocate', 'revision', 'simulator', 'judge'];
   const outputs = {};
@@ -620,6 +621,19 @@ export function decisionIntegrityIssues(record, options = {}) {
     }
     if (record.integrityVersion >= 6 && outputs.judge && outputs.analyst) {
       issues.push(...authoritativeJudgeIssues(outputs.judge, expected, outputs.analyst));
+    }
+    if (record.integrityVersion >= 7) {
+      const scenarios = outputs.simulator?.scenarios ?? [];
+      if (scenarios.some(({ type }, index) => type !== ['optimistic', 'realistic', 'pessimistic'][index])) {
+        issues.push('Simulator scenarios must use optimistic, realistic, pessimistic order.');
+      }
+      for (const [index, scenario] of scenarios.entries()) {
+        issues.push(...scenarioConsistencyIssues(scenario, outputs.revision?.strategies ?? [],
+          scenarioComparisonInputs(scenarios.slice(0, index), expected), expected));
+      }
+      if (outputs.judge?.agentDisagreements?.some(({ resolution }) => !completeDisagreement(resolution))) {
+        issues.push('Judge disagreements must finish their evidence-based explanations.');
+      }
     }
   }
   if (record.stages?.revision?.status === 'completed') {

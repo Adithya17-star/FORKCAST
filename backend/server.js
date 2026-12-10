@@ -5,12 +5,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { JsonStore } from './store.js';
 import { InferenceTelemetryStore } from './inference-telemetry.js';
+import { ComponentCheckpointStore } from './component-checkpoints.js';
 import { OllamaClient } from './ollama.js';
 import { DecisionOrchestrator } from './orchestrator.js';
 import { validateDecisionInput, validateSettings } from './validation.js';
 import { loadRuntimeConfig, projectRoot } from './config.js';
 
-export function createApp({ store, ollama, orchestrator, telemetry = null } = {}) {
+export function createApp({ store, ollama, orchestrator, telemetry = null, checkpoints = null } = {}) {
   const app = express();
   const localStore = store;
   const localOllama = ollama;
@@ -103,7 +104,8 @@ export function createApp({ store, ollama, orchestrator, telemetry = null } = {}
     try {
       const record = await localStore.getDecision(req.params.id);
       if (!record) return res.status(404).json({ error: 'Decision not found.' });
-      res.json(record);
+      const { checkpointLineage, ...publicRecord } = record;
+      res.json(publicRecord);
     } catch (error) { next(error); }
   });
   app.get('/api/decisions/:id/performance', async (req, res, next) => {
@@ -132,6 +134,7 @@ export function createApp({ store, ollama, orchestrator, telemetry = null } = {}
       if (!record) return res.status(404).json({ error: 'Decision not found.' });
       if (record.status === 'running') return res.status(409).json({ error: 'Cancel the running analysis before deleting it.' });
       await localStore.deleteDecision(req.params.id);
+      await checkpoints?.discardDecision(req.params.id);
       res.json({ ok: true });
     } catch (error) { next(error); }
   });
@@ -157,10 +160,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const config = loadRuntimeConfig();
   const store = await new JsonStore(config.directory, config).init();
   const telemetry = await new InferenceTelemetryStore(store.directory).init();
+  const checkpoints = await new ComponentCheckpointStore(store.directory).init();
   const ollama = new OllamaClient(() => store.getSettings());
   const research = new SearxngResearch(config.researchBaseUrl);
-  const orchestrator = new DecisionOrchestrator({ store, ollama, research, telemetry });
-  const app = createApp({ store, ollama, orchestrator, telemetry });
+  const orchestrator = new DecisionOrchestrator({ store, ollama, research, telemetry, checkpoints });
+  const app = createApp({ store, ollama, orchestrator, telemetry, checkpoints });
   const server = app.listen(config.port, '127.0.0.1', () => console.log(`FORKCAST API ready at http://127.0.0.1:${config.port}`));
 
   let shuttingDown = false;

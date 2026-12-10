@@ -11,10 +11,11 @@ export function StrategyAssessment({ strategy, compact = false }) {
     <p data-status={strategy.compliance}><b>Hard constraint compliance</b> · {strategy.complianceText}</p>
     <AssessmentList items={strategy.checks} />
     {!compact && <AssessmentList items={strategy.estimates} />}
+    <AssessmentList items={strategy.cashFlows} />
     <AssessmentList items={strategy.challenges} />
     {compact && <AssessmentList items={strategy.findings} />}
-    {strategy.scenarios.map(({ type, checks, estimates, reconciliations }) => (checks.length > 0 || estimates.length > 0 || reconciliations.length > 0) && (
-      <div key={type} className="scenario-integrity"><b>{type}</b><AssessmentList items={[...checks, ...(!compact ? estimates : []), ...reconciliations]} /></div>
+    {strategy.scenarios.map(({ type, checks, estimates, cashFlows, reconciliations }) => (checks.length > 0 || estimates.length > 0 || cashFlows.length > 0 || reconciliations.length > 0) && (
+      <div key={type} className="scenario-integrity"><b>{type}</b><AssessmentList items={[...checks, ...(!compact ? estimates : []), ...cashFlows, ...reconciliations]} /></div>
     ))}
   </div>;
 }
@@ -26,6 +27,7 @@ export default function DecisionAssessment({ view }) {
     ['Computed baseline assuming no revenue or additional expenditure', view.fixedCostLines],
     ['Arithmetic checks', view.calculations],
     ['Unmeasured requirements', view.unmeasured],
+    ['Original requirement wording', view.requirementWording ?? []],
     ['Baseline requirement checks', view.baselineChecks],
     ['Critical unknowns', view.criticalUnknowns],
     ['Integrity findings', view.findings],

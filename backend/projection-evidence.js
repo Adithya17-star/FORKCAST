@@ -1,4 +1,5 @@
 import { asOfMonth, currencyValues, financialMeasurement, measureKey, metricLabel } from './decision-measures.js';
+import { canonicalMetric, canonicalUnit } from './requirement-normalization.js';
 
 const targetWords = /\b(?:minimum|maximum|target(?:ed)?|threshold|requirement|required|desired|goal|milestone|objective)\b/i;
 const vagueBasis = /^(?:unknown|unverified|estimate|assumed|none|n\/?a|based on (?:the )?(?:plan|strategy|data|target|forecast|scenario))\W*$/i;
@@ -10,7 +11,8 @@ function targetOnly(text) {
   return !reasoning || targetWords.test(reasoning) || (reasoning.match(/\p{L}+/gu) ?? []).length < 4;
 }
 
-export function projectionEvidence(projection) {
+export function projectionEvidence(projection, normalized = false) {
+  if (normalized) projection = { ...projection, metric: canonicalMetric(projection.metric), unit: canonicalUnit(projection.unit) };
   const basis = projection.basis.trim();
   if (targetOnly(basis)) return { ...projection, source: 'target', evidence: 'unsupported' };
   // Require explanatory content. This is a screening rule, not verification of the assumption.
@@ -21,30 +23,31 @@ export function projectionEvidence(projection) {
   return { ...projection, source: 'model_estimate', evidence: grounded ? 'supported' : 'unsupported' };
 }
 
-export function narrativeMeasurements(texts) {
+export function narrativeMeasurements(texts, normalized = false) {
   return texts.filter(Boolean).flatMap((text) => text.split(
     /\n|;|(?<=[.!?])\s+|,?\s+(?=(?:and|with|resulting in|leading to|leaving|keeping)\s+(?:(?:an?|the|its)\s+)?(?:ending\s+)?(?:cash reserves?|ending cash|monthly revenue|revenue shortfalls?)\b)/i,
   )).flatMap((clause) => {
     if (unsupportedProse.test(clause) || targetOnly(clause)) return [];
     // An unscoped ending value stays unscoped. Prose in one metric cannot date another metric.
-    const value = financialMeasurement(clause) ?? unlabelledCurrencyClaim(clause);
+    const value = financialMeasurement(clause, undefined, normalized) ?? unlabelledCurrencyClaim(clause, normalized);
     return value ? [{ ...value, basis: clause.trim(), source: 'model_estimate', evidence: 'narrative_only' }] : [];
   });
 }
 
-function unlabelledCurrencyClaim(clause) {
-  if (currencyValues(clause).length || /\bbetween\b|\d\s*(?:[-–]|to)\s*\d/i.test(clause)) return null;
+function unlabelledCurrencyClaim(clause, normalized) {
+  if (currencyValues(clause, normalized).length || /\bbetween\b|\d\s*(?:[-–]|to)\s*\d/i.test(clause) ||
+      (normalized && /\b(?:lakhs?|crores?)\b/i.test(clause))) return null;
   const match = clause.match(/\b(cash reserves?|monthly revenue)\s*(?:(?:is|of|at|would be|projected at)\s+|[:=]\s*)?(-?\d[\d,]*(?:\.\d+)?)(?![\d,a-z])/i);
   if (!match) return null;
   const value = Number(match[2].replaceAll(',', ''));
   if (!Number.isFinite(value) || Math.abs(value) > 1e12) return null;
-  const month = asOfMonth(clause);
+  const month = asOfMonth(clause, normalized);
   return { metric: /^cash/i.test(match[1]) ? 'cash_reserve' : 'monthly_revenue', value, unit: null, ...(month ? { month } : {}) };
 }
 
 /** Keep every recorded claim, withhold disputed values from constraint checks. */
-export function reconcileProjections(projections = [], texts = []) {
-  const entries = projections.map(projectionEvidence);
+export function reconcileProjections(projections = [], texts = [], normalized = false) {
+  const entries = projections.map((projection) => projectionEvidence(projection, normalized));
   const findings = [];
   const flag = (code, metric, message) => findings.push({ code, metric, message });
   for (const entry of entries) {
@@ -59,7 +62,7 @@ export function reconcileProjections(projections = [], texts = []) {
       flag('conflicting_values', entry.metric, `Conflicting ${metricLabel(entry.metric)} values for the same unit and month.`);
     }
   }
-  for (const claim of narrativeMeasurements(texts)) {
+  for (const claim of narrativeMeasurements(texts, normalized)) {
     const candidates = entries.filter((entry) => entry.source !== 'target' && entry.metric === claim.metric);
     const exact = candidates.filter((entry) => measureKey(entry) === measureKey(claim));
     if (exact.length && exact.every((entry) => entry.value === claim.value)) continue;

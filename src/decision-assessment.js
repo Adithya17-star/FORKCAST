@@ -45,8 +45,17 @@ export function judgePlanViewData(judge, simulation) {
 }
 
 function estimateLine(entry) {
-  const label = entry.source === 'target' ? 'Target or requirement, excluded from compliance' : estimateLabel[entry.evidence] ?? 'Model estimate';
+  const label = entry.source === 'target' ? 'Target or requirement, excluded from compliance'
+    : entry.source === 'computed' && entry.evidence === 'supported' ? 'Computed from supplied cash flows' : estimateLabel[entry.evidence] ?? 'Model estimate';
   return `${label} · ${metric(entry.metric)} · ${quantity(entry.value, entry.unit)}${month(entry.month)} — ${entry.basis}`;
+}
+
+function cashFlowLine(check) {
+  const heading = `Cumulative cash flow${month(check.month)}`;
+  if (check.status !== 'reconciled') return `${heading} · ${check.status === 'conflicting' ? 'Conflicting' : 'Unknown'} · ${check.reason}`;
+  const amount = (value) => quantity(value, check.unit);
+  const revenue = check.recognizedRevenue == null ? '' : ` · recognized revenue ${amount(check.recognizedRevenue)}, tracked separately`;
+  return `${heading} · opening ${amount(check.startingCapital)} · fixed costs ${amount(check.fixedExpenses)} · receipts ${amount(check.cashReceipts)} · additional costs ${amount(check.additionalExpenses)} · funding ${amount(check.fundingReceived)} · debt proceeds ${amount(check.debtProceeds)} · debt repayments ${amount(check.debtRepayments)} · ending cash ${amount(check.endingCash)}${revenue} · ${check.source === 'computed' ? 'supplied inputs' : 'modeled assumptions'}`;
 }
 
 function calculationLine({ challengeId, status, claimed, computed, unit }) {
@@ -70,7 +79,8 @@ export function assessmentViewData(assessment, strategyName) {
   const checkRow = (check) => {
     const requirement = requirements.get(check.requirementId);
     const threshold = `${requirement.operator} ${quantity(requirement.value, requirement.unit)}${month(requirement.month)}`;
-    const value = check.value == null ? '' : ` · ${quantity(check.value, requirement.unit)} (${check.source === 'supplied' ? 'supplied' : 'model estimate'})`;
+    const source = { supplied: 'supplied', computed: 'computed' }[check.source] ?? 'model estimate';
+    const value = check.value == null ? '' : ` · ${quantity(check.value, requirement.unit)} (${source})`;
     const status = check.status === 'violated' && requirement.kind === 'objective' ? 'Objective shortfall' : statuses[check.status];
     const gap = check.status === 'violated' ? Math.abs(check.value - requirement.value) : null;
     const distance = gap === 0 ? ' · value sits at a strict boundary' : gap !== null ? ` · ${quantity(gap, requirement.unit)} from threshold` : '';
@@ -98,6 +108,8 @@ export function assessmentViewData(assessment, strategyName) {
     blockers: assessment.recommendation?.blockers ?? [],
     facts: assessment.facts.map((item) => `${metric(item.metric)} · ${quantity(item.value, item.unit)}${month(item.month)}`),
     unmeasured: assessment.unmeasured.map((item) => `${item.kind === 'hard' ? 'Hard constraint' : 'Objective'} · ${item.label} — Unknown`),
+    requirementWording: [...new Set([...assessment.requirements, ...assessment.unmeasured]
+      .flatMap((item) => (item.originalWording ?? []).filter((wording) => wording !== item.label)))],
     baselineChecks: assessment.baselineChecks.map(checkRow),
     fixedCostLines,
     calculations: (assessment.calculations ?? []).map(calculationLine),
@@ -108,10 +120,12 @@ export function assessmentViewData(assessment, strategyName) {
       compliance: item.compliance, complianceText: item.compliance === 'not_applicable' ? 'No applicable hard constraints recorded' : statuses[item.compliance],
       checks: item.checks.map(checkRow),
       estimates: item.estimates.map(estimateLine),
+      cashFlows: (item.cashFlows ?? []).map(cashFlowLine),
       scenarios: item.scenarios.map((scenario) => ({
         type: scenario.type,
         checks: scenario.checks.map(checkRow),
-        estimates: assessment.version === 5 ? scenario.estimates.map(estimateLine) : [],
+        estimates: assessment.version >= 5 ? scenario.estimates.map(estimateLine) : [],
+        cashFlows: (scenario.cashFlows ?? []).map(cashFlowLine),
         reconciliations: scenario.reconciliations.map((entry) => `${metric(entry.metric)} changes from ${quantity(entry.baseline, entry.unit)} to ${quantity(entry.value, entry.unit)}${month(entry.month)} · ${entry.explanation}`),
       })),
       findings: findings.filter((entry) => entry.strategyIds.includes(item.strategyId)),
@@ -130,9 +144,10 @@ export function assessmentMarkdown(view) {
     section('Computed baseline assuming no revenue or additional expenditure', view.fixedCostLines) +
     section('Arithmetic checks', view.calculations) +
     section('Unmeasured requirements', view.unmeasured) + section('Baseline requirement checks', checks(view.baselineChecks)) +
+    section('Original requirement wording', view.requirementWording ?? []) +
     section('Critical unknowns', view.criticalUnknowns) + section('Integrity findings', checks(view.findings)) +
     view.strategies.map((strategy) => `### ${strategy.name}\n\n**Hard constraint compliance:** ${strategy.complianceText}\n\n${bullets([
-      ...checks(strategy.checks), ...strategy.estimates, ...checks(strategy.challenges),
-      ...strategy.scenarios.flatMap((scenario) => [...checks(scenario.checks), ...scenario.estimates, ...scenario.reconciliations].map((text) => `${scenario.type} · ${text}`)),
+      ...checks(strategy.checks), ...strategy.estimates, ...strategy.cashFlows, ...checks(strategy.challenges),
+      ...strategy.scenarios.flatMap((scenario) => [...checks(scenario.checks), ...scenario.estimates, ...scenario.cashFlows, ...scenario.reconciliations].map((text) => `${scenario.type} · ${text}`)),
     ])}\n\n`).join('');
 }

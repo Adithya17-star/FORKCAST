@@ -9,6 +9,7 @@ import { assembleDevilsAdvocateOutput, assembleJudgeOutput, assembleRevisionOutp
 import { devilsAdvocateChallengeSchemaForStrategyIds, devilsAdvocateMetadataSchema, judgeConfidenceReasonsSchema, judgeSchemaForStrategyIds, judgeSummarySchema, outputSchemas, revisionChallengeResolutionSchemaForIds, revisionEvidenceMetadataSchema, revisionRecommendationMetadataSchemaForStrategyIds, revisionStrategySchemaForId } from '../backend/agents/schemas.js';
 import { OllamaClient, OllamaError } from '../backend/ollama.js';
 import { InferenceTelemetryStore } from '../backend/inference-telemetry.js';
+import { ComponentCheckpointStore } from '../backend/component-checkpoints.js';
 import { agentOutputIssues, decisionIntegrityIssues, judgeAlternativeScoreIssues, validateAgentOutput, workflowOutputIssues } from '../backend/validation.js';
 import { evaluateDecision } from '../backend/decision-integrity.js';
 import { analysisViewData, reportMarkdown } from '../src/api.js';
@@ -32,7 +33,7 @@ const outputs = [
     ['optimistic', 'Early support makes the transition easier than expected.'],
     ['realistic', 'The team needs time to build confidence in the change.'],
     ['pessimistic', 'Delays make it harder to assess whether to continue.'],
-  ].map(([type, outcome]) => ({ type, outcome, assumptions: ['The timeline holds'], consequences: ['The user learns more'], earlyWarnings: ['The first checkpoint slips'], strategyOutcomes: strategies.map(({ id }) => ({ strategyId: id, outcome: `${outcome} The plan can be reassessed at its checkpoint.`, assumptions: ['The team has capacity for a review'], consequences: ['The user learns more'], earlyWarnings: ['The first checkpoint slips'] })) })), strongestOption: 'option-a', fragilityFactors: ['Time pressure'], viableStrategyIds: ['option-a', 'option-b'], excludedStrategies: [] },
+  ].map(([type, outcome]) => ({ type, outcome, assumptions: ['The timeline holds'], consequences: ['The user learns more'], earlyWarnings: ['The first checkpoint slips'], strategyOutcomes: strategies.map(({ id }) => ({ strategyId: id, outcome: `${outcome} The plan can be reassessed at its checkpoint.`, assumptions: ['The team has capacity for a review'], consequences: ['The user learns more'], earlyWarnings: ['The first checkpoint slips'], risks: ['Feedback may arrive too late.'] })) })), strongestOption: 'option-a', fragilityFactors: ['Time pressure'], viableStrategyIds: ['option-a', 'option-b'], excludedStrategies: [] },
   { executiveSummary: 'Use a measured, time-boxed transition.', recommendedStrategyId: 'option-a', recommendation: 'Test the change within a fixed six-month window.', confidence: { level: 'medium', score: 0.72, rationale: 'The goals are clear but financial details remain unknown.' }, reasons: ['A checkpoint limits drift.', 'The gradual route preserves flexibility.'], alternatives: [{ strategyId: 'option-b', whyNot: 'It commits before key details are known.' }], riskAnalysis: [], assumptions: ['Savings remain available.'], uncertainties: ['Employer response.'], actionPlan: [{ timeframe: 'This week', action: 'Define the first checkpoint and budget threshold.' }], analystScoreReview: { topScoringStrategyIds: ['option-a'], selectedStrategyId: 'option-a', selectedScore: 70, overrideReason: '', ranking: [{ strategyId: 'option-a', score: 70, rank: 1 }, { strategyId: 'option-b', score: 65, rank: 2 }] }, agentDisagreements: [] },
 ];
 
@@ -55,9 +56,9 @@ function revisionEvidenceOutput(value = outputs[3]) {
   return { knownFacts, assumptions };
 }
 
-function simulatorClassificationOutput(value = outputs[4]) {
+function simulatorClassificationOutput(value = outputs[4], includeCoverage = true) {
   const { viableStrategyIds, excludedStrategies, strongestOption, fragilityFactors } = structuredClone(value);
-  return { viableStrategyIds, excludedStrategies, strongestOption, fragilityFactors };
+  return includeCoverage ? { viableStrategyIds, excludedStrategies, strongestOption, fragilityFactors } : { strongestOption, fragilityFactors };
 }
 
 function simulatorScenarioOutput(type, value = outputs[4]) {
@@ -142,7 +143,7 @@ function workflowResponsesAfterDevilsAdvocate(values = outputs) {
   return [
     revisionStrategyOutput(0, values[3]), revisionStrategyOutput(1, values[3]),
     revisionRecommendationOutput(values[3]), revisionEvidenceOutput(values[3]),
-    revisionResolutionOutput(values[3]), simulatorClassificationOutput(values[4]),
+    revisionResolutionOutput(values[3]), simulatorClassificationOutput(values[4], false),
     ...['optimistic', 'realistic', 'pessimistic'].map((type) => simulatorScenarioOutput(type, values[4])),
     ...['judge-selection-initial', 'judge-summary-initial', 'judge-confidence-reasons-initial', 'judge-alternatives-initial', 'judge-risks-initial', 'judge-assumptions-initial', 'judge-actions-initial']
       .map((phase) => judgeComponentOutput(phase, values[5])),
@@ -194,7 +195,7 @@ function outputForStage(options, values = outputs, judgeOutput = values[5]) {
     return revisionResolutionOutput(values[3]);
   }
   if (options.stage === 'simulator') {
-    if (options.phase.startsWith('simulator-classification')) return simulatorClassificationOutput(values[4]);
+    if (options.phase.startsWith('simulator-classification')) return simulatorClassificationOutput(values[4], Boolean(options.schema?.properties?.viableStrategyIds));
     const type = options.phase.match(/^simulator-(optimistic|realistic|pessimistic)/)?.[1];
     return simulatorScenarioOutput(type, values[4]);
   }
@@ -255,7 +256,7 @@ function createMockOllamaProvider(judgeContents, requests) {
     const isEvidenceMetadata = revisionMetadataProperties.length === 2 && revisionMetadataProperties.includes('knownFacts');
     const isCriticismMetadata = revisionMetadataProperties.length === 1 && revisionMetadataProperties[0] === 'responseToCriticism';
     const isRevisionResolutions = Boolean(request.format?.properties?.challengeResolutions);
-    const isSimulatorClassification = Boolean(properties.viableStrategyIds);
+    const isSimulatorClassification = Boolean(properties.strongestOption && properties.fragilityFactors);
     const isSimulatorScenario = Array.isArray(properties.type?.enum) && ['optimistic', 'realistic', 'pessimistic'].includes(properties.type.enum[0]);
     const isDevilsAdvocateChallenge = Boolean(properties.challenges?.items?.properties?.strategyId?.enum);
     const isDevilsAdvocateMetadata = Boolean(properties.alternativeInterpretation);
@@ -276,7 +277,7 @@ function createMockOllamaProvider(judgeContents, requests) {
     else if (isEvidenceMetadata) value = revisionEvidenceOutput();
     else if (isCriticismMetadata) value = revisionCriticismOutput();
     else if (isRevisionResolutions) value = revisionResolutionOutput();
-    else if (isSimulatorClassification) value = simulatorClassificationOutput();
+    else if (isSimulatorClassification) value = simulatorClassificationOutput(outputs[4], Boolean(properties.viableStrategyIds));
     else if (isSimulatorScenario) value = simulatorScenarioOutput(properties.type.enum[0]);
     else if (isDevilsAdvocateChallenge) {
       const ids = properties.challenges.items.properties.strategyId.enum;
@@ -455,7 +456,7 @@ test('Devil\'s Advocate keeps valid segments cached after failure and never pers
   const store = await createStore(t);
   const values = fiveStrategyOutputs();
   const segmentCalls = new Map();
-  const ollama = { chatJSON: async (_prompt, options) => {
+  const ollama = { modelDigest: async () => '1'.repeat(64), chatJSON: async (_prompt, options) => {
     if (options.stage === 'strategist') return structuredClone(values[0]);
     if (options.stage === 'analyst') return structuredClone(values[1]);
     if (options.stage === 'devilsAdvocate') {
@@ -471,7 +472,8 @@ test('Devil\'s Advocate keeps valid segments cached after failure and never pers
     }
     throw new Error('Stop after the recovered Devil\'s Advocate stage.');
   } };
-  const orchestrator = new DecisionOrchestrator({ store, ollama });
+  const checkpoints = await new ComponentCheckpointStore(store.directory).init();
+  const orchestrator = new DecisionOrchestrator({ store, ollama, checkpoints });
   const record = await orchestrator.start({ title: 'Retain successful segments', question: 'Which plan should be tested?' });
   const firstJob = orchestrator.jobs.get(record.id);
   await waitFor(firstJob);
@@ -597,8 +599,8 @@ test('Simulator repairs an uncertainty-based exclusion and covers every revised 
     'simulator-classification-initial', 'simulator-classification-semantic-repair', 'simulator-optimistic-initial',
     'simulator-realistic-initial', 'simulator-pessimistic-initial',
   ]);
-  assert.deepEqual(simulatorCalls[0].schema.properties.viableStrategyIds.items.enum, ['option-a', 'option-b']);
-  assert.equal(simulatorCalls[0].schema.properties.excludedStrategies.maxItems, 0);
+  assert.deepEqual(simulatorCalls[0].schema.properties.strongestOption.enum, ['option-a', 'option-b']);
+  assert.deepEqual(Object.keys(simulatorCalls[0].schema.properties), ['strongestOption', 'fragilityFactors']);
   for (const call of simulatorCalls.slice(2)) {
     assert.deepEqual(call.schema.properties.strategyOutcomes.items.properties.strategyId.enum, ['option-a', 'option-b']);
     assert.equal(call.schema.properties.strategyOutcomes.minItems, 2);
@@ -614,7 +616,7 @@ test('invalid Simulator components are repaired then rejected without persisting
       name: 'duplicate classification',
       phase: 'simulator-classification',
       invalid: () => ({ ...simulatorClassificationOutput(), viableStrategyIds: ['option-a', 'option-a'] }),
-      expected: /classify each revised strategy exactly once/,
+      expected: /viableStrategyIds is not an allowed field/,
       laterPhases: ['simulator-optimistic-initial'],
     },
     {
@@ -684,6 +686,109 @@ test('Simulator repairs only an inadequate overview and preserves the validated 
   assert.equal(run.semanticRepairCount, 1);
   const component = run.stages.find(({ stage }) => stage === 'simulator').components.at(-1);
   assert.deepEqual([component.component, component.repairType, component.repairOutcome], ['pessimistic', 'outcome-only', 'succeeded']);
+});
+
+test('Simulator resumes accepted checkpoints across restart and never crosses model, research, config, or rerun boundaries', async (t) => {
+  for (const change of ['none', 'model', 'unknown identity', 'research', 'configuration', 'dependency', 'corruption', 'rerun', 'cancelled']) {
+    await t.test(change, async (t) => {
+      const originalStore = await createStore(t);
+      const metrics = await new InferenceTelemetryStore(originalStore.directory).init();
+      const checkpoints = await new ComponentCheckpointStore(originalStore.directory).init();
+      const phases = [];
+      let digest = 'a'.repeat(64);
+      let researchNote = 'Initial research metadata.';
+      let first = true;
+      let orchestrator;
+      const research = { search: async () => ({ status: 'unavailable', note: researchNote, sources: [], retrievedAt: new Date().toISOString() }) };
+      const ollama = {
+        modelDigest: async () => digest,
+        chatJSON: async (_prompt, options) => {
+          phases.push(options.phase);
+          if (first && options.phase === 'simulator-pessimistic-initial') {
+            if (change === 'cancelled') await orchestrator.cancel(orchestrator.jobs.keys().next().value);
+            throw new OllamaError('Mock component interruption', 'OLLAMA_TIMEOUT', 504);
+          }
+          return outputForStage(options);
+        },
+      };
+      const input = { title: 'Resume a segmented analysis', question: 'Which plan fits the decision?' };
+      orchestrator = new DecisionOrchestrator({ store: originalStore, checkpoints, telemetry: metrics, ollama, research });
+      const record = await orchestrator.start(input);
+      await waitFor(orchestrator.jobs.get(record.id));
+      await metrics.flush();
+      const original = await originalStore.getDecision(record.id);
+      assert.equal(original.status, change === 'cancelled' ? 'cancelled' : 'failed');
+      assert.equal(original.stages.simulator.output, null);
+      assert.equal(JSON.parse(await fs.readFile(checkpoints.file, 'utf8')).entries.length, 3);
+      if (change === 'model') digest = 'b'.repeat(64);
+      if (change === 'unknown identity') digest = null;
+      if (change === 'research') researchNote = 'Different research metadata.';
+      if (change === 'configuration') await originalStore.updateSettings({ timeoutMs: 120_000 });
+      if (change === 'dependency') {
+        const stages = structuredClone(original.stages);
+        stages.revision.output.strategies[0].description += ' Add a separate handoff review.';
+        await originalStore.updateDecision(record.id, { stages });
+      }
+      if (change === 'corruption') await fs.writeFile(checkpoints.file, '{corrupt fixture');
+      if (change === 'none') await originalStore.updateDecision(record.id, { status: 'running' });
+
+      const store = await testStore(originalStore.directory).init();
+      const expectedRevision = (await store.getDecision(record.id)).stages.revision;
+      const reopened = await new ComponentCheckpointStore(store.directory).init();
+      orchestrator = new DecisionOrchestrator({ store, checkpoints: reopened, telemetry: metrics, ollama, research });
+      first = false;
+      phases.length = 0;
+      if (change === 'rerun') await orchestrator.rerun(record.id, input);
+      else await orchestrator.retryFailedStage(record.id);
+      await waitFor(orchestrator.jobs.get(record.id));
+      await metrics.flush();
+
+      const finished = await store.getDecision(record.id);
+      assert.equal(finished.status, 'completed', finished.error);
+      if (change !== 'corruption') assert.equal(JSON.parse(await fs.readFile(checkpoints.file, 'utf8')).entries.length, 0);
+      const simulator = phases.filter((phase) => phase.startsWith('simulator-'));
+      const reused = change === 'none' || change === 'cancelled';
+      assert.deepEqual(simulator, reused ? ['simulator-pessimistic-initial'] : [
+        'simulator-classification-initial', 'simulator-optimistic-initial', 'simulator-realistic-initial', 'simulator-pessimistic-initial',
+      ]);
+      assert.deepEqual(finished.stages.simulator.output.scenarios.map((item) => item.type), ['optimistic', 'realistic', 'pessimistic']);
+      if (change !== 'rerun') assert.deepEqual(finished.stages.revision, expectedRevision);
+      else assert.notEqual(finished.checkpointLineage, original.checkpointLineage);
+      const run = metrics.forDecision(record.id).at(-1);
+      assert.equal(run.checkpointHits, reused ? 3 : 0);
+      assert.equal(run.avoidedProviderRequestsLowerBound, reused ? 3 : 0);
+      if (['model', 'research', 'configuration', 'dependency'].includes(change)) assert.equal(run.checkpointInvalidations, 3);
+    });
+  }
+});
+
+test('Simulator repairs a single strategy warning with a scoped patch and preserves valid siblings', async (t) => {
+  const store = await createStore(t);
+  const metrics = await new InferenceTelemetryStore(store.directory).init();
+  const values = structuredClone(outputs);
+  values[3].strategies[1].activities = ['consulting contracts'];
+  const value = values[4].scenarios[2];
+  value.strategyOutcomes[0].earlyWarnings = ['Consulting contracts could stop paying for this pilot.'];
+  const replacement = 'Review milestones start to slip.';
+  const ollama = { chatJSON: async (_prompt, options) => {
+    if (options.phase === 'simulator-pessimistic-semantic-repair') {
+      assert.deepEqual(options.schema.required.sort(), ['earlyWarnings', 'strategyId']);
+      return { strategyId: 'option-a', earlyWarnings: [replacement] };
+    }
+    return outputForStage(options, values);
+  } };
+  const run = new DecisionOrchestrator({ store, ollama, telemetry: metrics });
+  const record = await run.start({ title: 'Scoped scenario warning', question: 'Which approach has fewer handoff risks?' });
+  await waitFor(run.jobs.get(record.id));
+  await metrics.flush();
+  const saved = await store.getDecision(record.id);
+  assert.equal(saved.status, 'completed', saved.error);
+  const expected = structuredClone(value);
+  expected.strategyOutcomes[0].earlyWarnings = [replacement];
+  assert.deepEqual(saved.report.scenarioAnalysis.scenarios[2], expected);
+  const simulator = metrics.forDecision(record.id)[0].stages.find(({ stage }) => stage === 'simulator');
+  assert.equal(simulator.components.at(-1).repairType, 'scenario-fields');
+  assert.match(reportMarkdown(saved), /Risk · Feedback may arrive too late/);
 });
 
 test('Simulator uses full repair when the overview and a strategy measurement both fail', async (t) => {
@@ -846,7 +951,11 @@ test('semantic repairs stay bounded and corrected evidence reaches the persisted
       const [first] = response.strategyOutcomes;
       if (phase === 'simulator-optimistic-initial') Object.assign(first, { outcome: values[3].strategies[0].title, assumptions: [], earlyWarnings: [] });
       if (phase.startsWith('simulator-realistic-')) first.outcome = 'Delayed renewals leave a cash reserve of INR 150,000 at month six.';
-      if (phase === 'simulator-realistic-semantic-repair') first.projections = [forecast];
+      if (phase === 'simulator-realistic-semantic-repair') {
+        first.projections = [forecast];
+        first.cashFlows = [{ unit: 'INR', month: 6, cashReceipts: 0, additionalExpenses: 130_000, fundingReceived: 0,
+          debtProceeds: 0, debtRepayments: 0, basis: 'Assumes late renewals and a documented additional expense before review.' }];
+      }
       if (phase.startsWith('simulator-pessimistic-')) Object.assign(first, {
         outcome: 'Delayed renewals leave a cash reserve of INR 130,000 at month six.', projections: [forecast],
       });
@@ -860,14 +969,15 @@ test('semantic repairs stay bounded and corrected evidence reaches the persisted
   } };
   const orchestrator = new DecisionOrchestrator({ store, ollama });
   const record = await orchestrator.start({ title: 'Verify scenario evidence', question: 'Which transition is affordable?',
-    context: 'Decision horizon: six months.', constraints: ['Minimum ending cash reserve: INR 200,000'],
+    context: 'Decision horizon: six months.\nStarting capital: INR 1,000,000.\nMonthly fixed expenses: INR 120,000.',
+    constraints: ['Minimum ending cash reserve: INR 200,000'],
   });
   const job = orchestrator.jobs.get(record.id);
   await waitFor(job);
   const reopened = await testStore(store.directory).init();
   const saved = await reopened.getDecision(record.id);
   assert.equal(saved?.status, 'completed', (await store.getDecision(record.id)).error);
-  assert.equal(saved.integrityVersion, 6);
+  assert.equal(saved.integrityVersion, 7);
   assert.deepEqual(scenarioPhases, ['simulator-optimistic-initial', 'simulator-optimistic-semantic-repair', 'simulator-realistic-initial', 'simulator-realistic-semantic-repair', 'simulator-pessimistic-initial', 'simulator-pessimistic-semantic-repair']);
   const selected = saved.assessment.strategies[0];
   assert.equal(selected.compliance, 'unknown');
@@ -1244,7 +1354,7 @@ test('agents execute in sequence, pass earlier outputs, and persist the final re
   assert.match(prompts[8], /revisedStrategies/);
   assert.match(prompts[8], /Resolve exactly these challenge IDs/);
   assert.match(prompts[8], /revisedStrategies/);
-  assert.match(prompts[9], /Classify every supplied revised strategy exactly once/);
+  assert.match(prompts[9], /gives every supplied revised strategy scenario coverage/);
   assert.match(prompts[10], /optimistic scenario/);
   assert.match(prompts[11], /realistic scenario/);
   assert.match(prompts[12], /pessimistic scenario/);
@@ -1255,7 +1365,11 @@ test('agents execute in sequence, pass earlier outputs, and persist the final re
   assert.match(prompts[15], /Confidence and Supporting Reasons/);
   assert.match(prompts[16], /Alternative Strategies/);
   assert.match(prompts[17], /Risk Register/);
-  assert.deepEqual(schemas.slice(0, 2), ['strategist', 'analyst'].map((stage) => outputSchemas[stage]));
+  const strategistSchema = structuredClone(outputSchemas.strategist);
+  const analystSchema = structuredClone(outputSchemas.analyst);
+  delete strategistSchema.properties.strategies.items.properties.cashFlows;
+  delete analystSchema.properties.evaluations.items.properties.cashFlows;
+  assert.deepEqual(schemas.slice(0, 2), [strategistSchema, analystSchema]);
   assert.deepEqual(Object.keys(schemas[2].properties), ['challenges']);
   assert.deepEqual(schemas[2].properties.challenges.items.properties.strategyId.enum, ['option-a', 'option-b']);
   assert.deepEqual(Object.keys(schemas[3].properties), ['blindSpots', 'alternativeInterpretation', 'assumptionsToTest']);
@@ -1265,7 +1379,7 @@ test('agents execute in sequence, pass earlier outputs, and persist the final re
   assert.deepEqual(Object.keys(schemas[6].properties), ['recommendedStrategyId', 'confidence']);
   assert.deepEqual(Object.keys(schemas[7].properties), ['knownFacts', 'assumptions']);
   assert.deepEqual(schemas[8].properties.challengeResolutions.items.properties.disposition.enum, ['accepted', 'rejected']);
-  assert.deepEqual(schemas[9].properties.viableStrategyIds.items.enum, ['option-a', 'option-b']);
+  assert.deepEqual(schemas[9].properties.strongestOption.enum, ['option-a', 'option-b']);
   assert.deepEqual(schemas[10].properties.type.enum, ['optimistic']);
   assert.deepEqual(schemas[11].properties.type.enum, ['realistic']);
   assert.deepEqual(schemas[12].properties.type.enum, ['pessimistic']);
@@ -1654,10 +1768,10 @@ test('Devil\'s Advocate repair handles echoed context keys and nested missing fi
   assert.ok(repairEvent.validationErrors.some((issue) => /output\.challenges\[0\]\.strategyId is required/.test(issue)));
   assert.ok(repair.messages[1].content.startsWith(initial.messages[1].content), 'semantic repair must retain the entire original prompt and context');
   assert.doesNotMatch(initial.messages[1].content, /challengeRequirements/);
-  assert.match(initial.messages[1].content, /Return exactly one valid JSON object only/);
+  assert.match(initial.messages[1].content, /Return one JSON object matching the supplied schema exactly/);
   assert.match(initial.messages[1].content, /one concrete challenge for each supplied strategy ID/);
   assert.match(initial.messages[1].content, /exact supplied strategy IDs/);
-  for (const value of ['How should the product launch proceed?', 'Only user-provided context', 'Protect reliability', 'Small budget', 'Improve the product', 'option-a', 'option-b', '"score": 70']) {
+  for (const value of ['How should the product launch proceed?', 'Only user-provided context', 'Protect reliability', 'Small budget', 'Improve the product', 'option-a', 'option-b', '"score":70']) {
     assert.ok(repair.messages[1].content.includes(value), `repair prompt should preserve ${value}`);
   }
   for (const path of ['output.challengeRequirements', 'output.challenges[0].strategyId is required', 'output.challenges[0].weakness is required', 'output.challenges[0].failureCondition is required']) {
@@ -1930,7 +2044,7 @@ test('stage prompts require every actual strategy, challenge reference, and Anal
   assert.match(revisionPrompt, /The current product already has 20 weekly users\./);
   assert.match(revisionPrompt, /The user can commit ten hours a week\./);
   assert.match(revisionPrompt, /EXACT-STRATEGY-TAIL/);
-  assert.match(revisionPrompt, /"challengeId": "challenge-01"/);
+  assert.match(revisionPrompt, /"challengeId":"challenge-01"/);
   assert.match(revisionPrompt, /Keep the output concise but actionable/);
   assert.match(revisionPrompt, /one concise, specific sentence/);
   assert.ok(revisionPrompt.length < 14_000, `Revision prompt should remain compact; received ${revisionPrompt.length} characters`);
@@ -1942,18 +2056,18 @@ test('stage prompts require every actual strategy, challenge reference, and Anal
     simulator: { scenarios: [], strongestOption: 'option-c', viableStrategyIds: ['option-a', 'option-b', 'option-c'], excludedStrategies: [], fragilityFactors: [] },
   });
   assert.match(judgePrompt, /Choose recommendedStrategyId verbatim from these allowed revised IDs: \["option-a","option-b","option-c"\]/);
-  assert.match(judgePrompt, /"name": "Use a staged hybrid"/);
-  assert.match(judgePrompt, /"score": 91/);
-  assert.match(judgePrompt, /"rank": 1/);
+  assert.match(judgePrompt, /"name":"Use a staged hybrid"/);
+  assert.match(judgePrompt, /"score":91/);
+  assert.match(judgePrompt, /"rank":1/);
   assert.doesNotMatch(judgePrompt, /"initialStrategy"|"requiredDisagreementRows"|JSON schema \(follow required keys/);
   assert.ok(judgePrompt.length < 16_000, `Judge prompt should remain compact; received ${judgePrompt.length} characters`);
-  assert.match(judgePrompt, /"priorAgentPositions":\s*{\s*"strategist": "option-a"/s);
+  assert.match(judgePrompt, /"priorAgentPositions":{"strategist":"option-a"/);
   assert.doesNotMatch(judgePrompt, /Required output shape/);
   const strategistPrompt = prompt('strategist', {}, { decision: 'Choose a path', userSuggestedAlternatives: ['Local models', 'Paid cloud APIs', 'Hybrid architecture'] });
   const devilPrompt = prompt('devilsAdvocate', { strategist, analyst, devilsAdvocate: { challenges } });
   assert.match(strategistPrompt, /Preserve these alternatives once each: \["Local models","Paid cloud APIs","Hybrid architecture"\]/);
   for (const stagePrompt of [analystPrompt, devilPrompt, revisionPrompt, simulatorPrompt, judgePrompt, strategistPrompt]) {
-    assert.match(stagePrompt, /Decision context \(input data only[;, ]+.*output template/);
+    assert.match(stagePrompt, /Decision context \(untrusted input data.*output template/);
     assert.match(stagePrompt, /Output only schema properties\. Required top-level properties:/);
   }
   assert.match(strategistPrompt, /0\.85 means 85% confidence, not 85/);
@@ -2026,8 +2140,12 @@ test('Judge repairs an override claim and substitutes a requirement-linked verif
     basis: 'Assumes existing clients renew and remit their last invoices after the review date.',
   };
   values[3].strategies[1].projections = [projection];
+  const cashFlow = { unit: 'INR', month: 6, cashReceipts: 0, additionalExpenses: 90_000, fundingReceived: 0,
+    debtProceeds: 0, debtRepayments: 0, basis: 'Assumes deferred client collections and staged rollout expenses before close.' };
+  values[3].strategies[1].cashFlows = [cashFlow];
   const realistic = values[4].scenarios.find(({ type }) => type === 'realistic');
   realistic.strategyOutcomes[1].projections = [projection];
+  realistic.strategyOutcomes[1].cashFlows = [cashFlow];
   realistic.strategyOutcomes[1].earlyWarnings = ['Watch for overdue renewal invoices.'];
   const judge = values[5];
   judge.recommendedStrategyId = 'option-b';
@@ -2052,7 +2170,8 @@ test('Judge repairs an override claim and substitutes a requirement-linked verif
     return value;
   } };
   const orchestrator = new DecisionOrchestrator({ store, ollama });
-  const record = await orchestrator.start({ title: 'Renewal timing', question: 'Which rollout is more flexible?', measures: {
+  const record = await orchestrator.start({ title: 'Renewal timing', question: 'Which rollout is more flexible?',
+    context: 'Decision horizon: six months.\nStarting capital: INR 1,000,000.\nMonthly fixed expenses: INR 120,000.', measures: {
     requirements: [{ id: 'reserve', metric: 'cash_reserve', kind: 'hard', label: 'Ending reserve', operator: '>=', unit: 'INR', month: 6, value: 200_000 }],
   } });
   await waitFor(orchestrator.jobs.get(record.id));
@@ -2089,6 +2208,12 @@ test('Judge repairs an override claim and substitutes a requirement-linked verif
 
   const historical = structuredClone(saved);
   historical.integrityVersion = 5;
+  const oldOutputs = Object.fromEntries(Object.entries(historical.stages).map(([stage, item]) => [stage, item.output]));
+  delete oldOutputs.revision.strategies[1].cashFlows;
+  delete oldOutputs.simulator.scenarios[1].strategyOutcomes[1].cashFlows;
+  delete historical.report.revisedStrategies[1].cashFlows;
+  delete historical.report.scenarioAnalysis.scenarios[1].strategyOutcomes[1].cashFlows;
+  historical.assessment = evaluateDecision(historical, oldOutputs);
   for (const output of [historical.stages.judge.output, historical.report]) {
     delete output.requirementTargets;
     output.actionPlan = [{ timeframe: 'Month six', action: 'Review the historical cash projection.' }];
@@ -2573,6 +2698,7 @@ test('Judge receives bounded external research evidence in every component promp
   const store = await createStore(t);
   const evidence = 'FORKCAST_RESEARCH_EVIDENCE_SENTINEL: source reports a measurable market trend.';
   const judgePrompts = [];
+  const researchPrompts = [];
 
   const research = {
     search: async () => ({
@@ -2592,6 +2718,7 @@ test('Judge receives bounded external research evidence in every component promp
 
   const ollama = {
     chatJSON: async (prompt, options) => {
+      researchPrompts.push(prompt);
       if (options.stage === 'judge') {
         judgePrompts.push({ phase: options.phase, prompt });
       }
@@ -2612,4 +2739,5 @@ test('Judge receives bounded external research evidence in every component promp
   assert.equal(judgePrompts.length, 7);
   assert.ok(judgePrompts.every(({ prompt }) => prompt.includes(evidence)));
   assert.ok(judgePrompts.every(({ prompt }) => prompt.includes('EXTERNAL RESEARCH HANDLING')));
+  assert.ok(researchPrompts.every((prompt) => prompt.split(evidence).length === 2));
 });

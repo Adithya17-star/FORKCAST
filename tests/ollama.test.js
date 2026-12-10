@@ -22,6 +22,20 @@ const validDevilsAdvocateOutput = {
   assumptionsToTest: ['The available weekly hours remain stable.'],
 };
 
+test('checkpoint identity requires an unambiguous immutable digest from local model metadata', async () => {
+  const config = await settings();
+  let models = [{ name: config.model, digest: `sha256:${'A'.repeat(64)}` }];
+  const client = new OllamaClient(settings, async (url) => {
+    assert.ok(url.endsWith('/api/tags'));
+    return jsonResponse({ models });
+  });
+  assert.equal(await client.modelDigest(config), 'a'.repeat(64));
+  models.push(structuredClone(models[0]));
+  assert.equal(await client.modelDigest(config), null);
+  models = [{ name: config.model, digest: 'mutable-tag' }];
+  assert.equal(await client.modelDigest(config), null);
+});
+
 test('chatJSON accepts fenced JSON and a single JSON object surrounded by prose', async () => {
   for (const content of ['```json\n{"ok":true}\n```', 'Result follows: {"ok":true}']) {
     const client = new OllamaClient(settings, async () => modelResponse(content));
