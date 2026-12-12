@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client';
 import { api, AGENT_META, PIPELINE, analysisViewData, confidencePercent, executionStageLabel, executionStageStatus, formatDate, strategyName, scenarioEvidence, downloadReport, encode } from './api.js';
 import DecisionAssessment, { AssessmentList, StrategyAssessment } from './DecisionAssessment.jsx';
 import DecisionMeasuresFields, { serializeMeasures } from './DecisionMeasuresFields.jsx';
+import DecisionIntelligence from './DecisionIntelligence.jsx';
+import { explorationRunKey } from './exploration-storage.js';
 import { visibleAgentItems } from './decision-assessment.js';
 import './styles.css';
 
@@ -214,7 +216,7 @@ function App() {
     </aside>
     <main className="main-area">
       <header className="topbar"><div className="breadcrumb"><span>FORKCAST</span><b>/</b><strong>{page === 'command' ? 'OVERVIEW' : page === 'new' ? 'NEW DECISION' : page === 'edit' ? 'EDIT DECISION' : page === 'analysis' ? 'ANALYSIS WORKSPACE' : page === 'history' ? 'HISTORY' : 'SETTINGS'}</strong></div><div className="top-actions"><span className="local-only"><i></i> LOCAL INFERENCE</span><button className="button button-primary button-small" onClick={() => setPage('new')}><span>＋</span> New decision</button></div></header>
-      {notice && <div className="notice"><span>{notice}</span><button onClick={() => setNotice('')} aria-label="Dismiss message">×</button></div>}
+      {notice && <div className="notice"><span role="alert">{notice}</span><button onClick={() => setNotice('')} aria-label="Dismiss message">×</button></div>}
       <div className="page-content" key={`${page}-${page === 'analysis' ? activeId : ''}`}>
         {page === 'command' && <Dashboard connection={connection} history={history} onNew={() => setPage('new')} onOpen={openDecision} onSettings={() => setPage('settings')} />}
         {page === 'new' && <DecisionWorkspace onSubmit={startAnalysis} loading={loading} connection={connection} onSettings={() => setPage('settings')} />}
@@ -233,7 +235,7 @@ function App() {
         {page === 'analysis' && !record && <div className="empty-state"><div className="empty-glyph">◈</div><h2>No active analysis</h2><p>Start a decision to see the agents work through it.</p><button className="button button-primary" onClick={() => setPage('new')}>Start a decision</button></div>}
         {page === 'history' && <HistoryPage history={history} query={historyQuery} onQuery={setHistoryQuery} onOpen={openDecision} onEdit={editDecision} onDelete={deleteDecision} />}
         {page === 'settings' && settings && <SettingsPage settings={settings} onSave={async (value) => { const saved = await api('/settings', { method: 'PUT', body: JSON.stringify(value) }); setSettings(saved); await refreshConnection(); return saved; }} onTest={() => api('/ollama/test', { method: 'POST' })} onRefreshModels={() => api('/ollama/models')} />}
-        {page === 'settings' && !settings && <div className="loading-block">Loading settings…</div>}
+        {page === 'settings' && !settings && <div className="loading-block" role="status">Loading settings…</div>}
       </div>
     </main>
   </div>;
@@ -250,7 +252,10 @@ function Dashboard({ connection, history, onNew, onOpen, onSettings }) {
     <div className="hero-panel"><div className="hero-orbit orbit-a"></div><div className="hero-orbit orbit-b"></div><div className="hero-copy"><div className="eyebrow"><span className="live-pulse"></span> LOCAL DECISION ENGINE</div><h1>Think it through.<br /><em>Before you choose.</em></h1><p>Five specialist agents examine one decision from different angles, then build a clear path forward.</p><button className="button button-primary" onClick={onNew}>Explore a decision <span>↗</span></button></div><div className="hero-system"><div className="system-ring"><div className="ring-core"><span>F</span></div>{AGENT_META.map((agent, index) => <div className={`orbit-node node-${index}`} key={agent.key}>{agent.mark}</div>)}</div><div className="system-caption"><span className="green-tick"></span> SIX ANALYSIS STAGES <span className="caption-divider">/</span> FIVE SPECIALISTS</div></div><div className="hero-index">01 <span>—</span> 05</div></div>
     <div className="metrics-row"><Metric label="DECISIONS ANALYZED" value={completed.toString().padStart(2, '0')} note="Saved to local history" /><Metric label="AGENTS IN PLAY" value="05" note="Specialized perspectives" accent="cyan" /><Metric label="INFERENCE ENGINE" value={connection?.connected ? 'READY' : 'OFFLINE'} note={connection?.connected ? connection.model : 'Connect Ollama to run analysis'} accent={connection?.connected ? 'green' : 'amber'} onClick={connection?.connected ? undefined : onSettings} /></div>
     <div className="section-head"><div><div className="eyebrow">DECISION PIPELINE</div><h2>Different lenses. One considered path.</h2></div><span className="section-side-note">Sequential analysis · Local inference</span></div>
-    <div className="agent-strip">{AGENT_META.map((agent, index) => <React.Fragment key={agent.key}><div className="agent-mini"><div className={`agent-avatar ${agent.tone}`}>{agent.mark}</div><div><span>{agent.tag}</span><b>{agent.name}</b></div></div>{index < AGENT_META.length - 1 && <span className="agent-connector">→</span>}</React.Fragment>)}</div>
+    <ol className="homepage-pipeline" aria-label="Six analysis stages">{PIPELINE.map(([key, label]) => {
+      const agent = AGENT_META.find((item) => item.key === (key === 'revision' ? 'strategist' : key));
+      return <li key={key}><span className={`agent-avatar ${agent.tone}`} aria-hidden="true">{agent.mark}</span><b>{label}</b></li>;
+    })}</ol>
     <div className="section-head recent-head"><div><div className="eyebrow">YOUR WORKSPACE</div><h2>Recent decisions</h2></div><button className="text-button" disabled={!history.length} onClick={() => history[0] && onOpen(history[0].id)}>View latest <span>→</span></button></div>
     {running && <button className="running-banner" onClick={() => onOpen(running.id, { live: true })}><span className="running-spinner"></span><span><b>Analysis in progress</b><small>{running.title} · {running.currentStage ?? 'Preparing'}</small></span><span className="banner-action">Open workspace ↗</span></button>}
     {history.length ? <div className="recent-grid">{history.slice(0, 3).map((item) => <DecisionCard key={item.id} item={item} onClick={() => onOpen(item.id, { live: item.status === 'running' })} />)}</div> : <div className="empty-card"><div className="empty-rings">✳</div><div><b>Start with the decision in front of you.</b><p>Your analysis and agent outputs stay on this device.</p></div><button className="button button-outline" onClick={onNew}>Start first analysis</button></div>}
@@ -258,7 +263,11 @@ function Dashboard({ connection, history, onNew, onOpen, onSettings }) {
   </>;
 }
 
-function Metric({ label, value, note, accent = 'green', onClick }) { return <div className={`metric-card ${accent}`} onClick={onClick} role={onClick ? 'button' : undefined} tabIndex={onClick ? 0 : undefined}><div className="metric-label">{label}</div><strong>{value}</strong><small>{note}</small></div>; }
+function Metric({ label, value, note, accent = 'green', onClick }) {
+  const className = `metric-card ${accent}`;
+  const contents = <><span className="metric-label">{label}</span><strong>{value}</strong><small>{note}</small></>;
+  return onClick ? <button type="button" className={className} onClick={onClick}>{contents}</button> : <div className={className}>{contents}</div>;
+}
 
 function DecisionCard({ item, onClick }) {
   return <button className="decision-card" onClick={onClick}><div className="decision-card-top"><span className={`pill-status ${item.status}`}>{item.status === 'running' && <i></i>}{item.status}</span><span>{formatDate(item.createdAt)}</span></div><h3>{item.title}</h3><p>{item.executiveSummary || item.error || item.question}</p><div className="decision-card-foot"><span>{item.status === 'completed' ? 'OPEN REPORT' : item.status === 'running' ? 'VIEW LIVE ANALYSIS' : 'VIEW ANALYSIS'}</span><b>↗</b></div></button>;
@@ -361,7 +370,9 @@ function DecisionWorkspace({
 function AnalysisWorkspace({ record, tab, setTab, feed, onCancel, onRetry, retrying, onExport, onNew, onEdit, onOpenMap }) {
   const stageProgress = PIPELINE.filter(([key]) => record.stages?.[key]?.status === 'completed').length;
   const busy = record.status === 'running';
-  const tabs = [['live', 'Agent workspace'], ['map', 'Decision fork map'], ['report', 'Final report']];
+  const hasIntelligence = record.status === 'completed' && Boolean(record.report);
+  const tabs = [['live', 'Agent workspace'], ['map', 'Decision fork map'], ['report', 'Final report'],
+    ...(hasIntelligence ? [['intelligence', 'Decision intelligence']] : [])];
   return <>
     <div className="analysis-heading">
       <div>
@@ -401,10 +412,11 @@ function AnalysisWorkspace({ record, tab, setTab, feed, onCancel, onRetry, retry
       </div>
     </div>
     <div className="run-progress"><div><span className="progress-kicker">{busy ? 'IN PROGRESS' : record.status === 'completed' ? 'ANALYSIS COMPLETE' : `${record.status.toUpperCase()} ANALYSIS`}</span><b>{busy ? PIPELINE.find(([, label]) => label && record.currentStage && label.toLowerCase().includes(record.currentStage.toLowerCase()))?.[1] ?? (record.currentStage ? PIPELINE.find(([key]) => key === record.currentStage)?.[1] : 'Preparing the agent workspace') : record.status === 'completed' ? 'A recommendation is ready to review' : record.error || 'Partial analysis saved.'}</b></div><div className="progress-right"><span>{stageProgress} / 6 stages</span><div className="progress-track"><i style={{ width: `${(stageProgress / 6) * 100}%` }}></i></div></div></div>
-    <div className="tab-bar">{tabs.map(([key, label]) => <button key={key} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>{label}{key === 'report' && record.report && <span className="tab-ready">READY</span>}</button>)}</div>
+    <nav className="tab-bar" aria-label="Analysis views">{tabs.map(([key, label]) => <button key={key} aria-pressed={tab === key} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>{label}{key === 'report' && record.report && <span className="tab-ready">READY</span>}</button>)}</nav>
     {tab === 'live' && <LiveView record={record} feed={feed} />}
     {tab === 'map' && <ForkMap record={record} />}
-    {tab === 'report' && <ReportView record={record} onExport={onExport} onMap={onOpenMap} />}
+    {tab === 'report' && <ReportView record={record} onExport={onExport} onMap={onOpenMap} onExplore={hasIntelligence ? () => setTab('intelligence') : null} />}
+    {tab === 'intelligence' && hasIntelligence && <DecisionIntelligence key={explorationRunKey(record)} record={record} onReport={() => setTab('report')} onEvidence={() => setTab('live')} />}
   </>;
 }
 
@@ -488,7 +500,7 @@ function JudgePlan({ plan }) {
   </>;
 }
 
-function ReportView({ record, onExport, onMap }) {
+function ReportView({ record, onExport, onMap, onExplore }) {
   const report = record.report;
   if (!report) return <div className="report-empty"><div className="report-empty-mark">◌</div><h2>The report is taking shape.</h2><p>{record.status === 'running' ? 'The Orchestrator writes the final synthesis after all previous stages are complete.' : record.error || 'A complete report is not available for this run.'}</p><button className="button button-outline" onClick={() => onMap()}>Review the analysis map</button></div>;
   const analysis = analysisViewData(record);
@@ -498,6 +510,7 @@ function ReportView({ record, onExport, onMap }) {
   return <div className="report-layout"><article className="report-main">
     <div className="report-kicker"><span className="report-stamp">F</span><span>FORKCAST DECISION BRIEF<br /><b>{formatDate(record.completedAt || record.updatedAt)}</b></span><span className="report-id">#{record.id.slice(0, 8).toUpperCase()}</span></div>
     <div className="report-title-block"><div className="eyebrow">EXECUTIVE SUMMARY</div><h2>{report.executiveSummary}</h2><p className="report-question">“{record.question}”</p></div>
+    {onExplore && <div className="report-explore"><button className="button button-outline button-small" onClick={onExplore}>Explore this decision</button></div>}
     <div className="recommendation-block"><div className="recommendation-top"><span className="rec-icon">↗</span><span>{assessment?.readiness ?? "Recommended strategy"}</span>{!assessment && <span className="confidence-pill">{report.confidence.level} confidence · {confidencePercent(record, report.confidence.score)}/100</span>}</div><h3>{selected?.title ?? report.recommendedStrategyId}</h3><p>{report.recommendation}</p><div className="rec-rationale"><span>WHY THIS FITS</span><p>{selected?.rationale ?? report.reasons[0]}</p></div></div>
     <DecisionAssessment view={assessment} />
     <ReportSection title="The case for this path" number="01"><ul className="reason-list">{report.reasons.map((item, index) => <li key={index}><span>{String(index + 1).padStart(2, '0')}</span><p>{item}</p></li>)}</ul></ReportSection>

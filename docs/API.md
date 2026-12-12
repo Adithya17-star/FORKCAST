@@ -107,6 +107,8 @@ For integrity version 7, viable strategy outcomes include risks and retain separ
 
 The workspace, map, report, and both export formats use the same assessment. Older saved decisions remain readable and fields unavailable in a legacy record are shown as unrecorded.
 
+The interactive decision intelligence workspace reads completed decision records from the existing endpoints. Exploratory weights, scores and hypothetical assumptions are stored in the current browser by completed run. They are not sent to this API, included in the original report exports, or written to decision or checkpoint files. This client feature requires no API or integrity version change.
+
 ## Local performance summaries
 
 `GET /api/decisions/:id/performance` returns `{ "runs": [...] }` in attempt order. An existing decision without retained telemetry returns an empty array. A missing decision returns `404`. The endpoint does not rerun analysis or reconstruct metrics for older decisions.

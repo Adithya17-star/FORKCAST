@@ -1,6 +1,6 @@
 import { asOfMonth, currencyValues } from './decision-measures.js';
 
-function decimalDistance(left, right) {
+export function decimalDistance(left, right) {
   const decimal = (value) => {
     const [coefficient, exponent] = value.toExponential().split('e');
     const digits = coefficient.split('.')[1]?.length ?? 0;
@@ -13,7 +13,7 @@ function decimalDistance(left, right) {
   return Number(`${scale(a) - scale(b)}e${power}`);
 }
 
-function targetDifference(requirement, check) {
+export function targetDifference(requirement, check) {
   if (check?.value == null || !['satisfied', 'violated'].includes(check.status)) return null;
   if (check.value === requirement.value) return { kind: check.status === 'violated' ? 'strict_boundary' : 'at_target', value: 0 };
   const above = check.value > requirement.value;

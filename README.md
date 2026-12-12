@@ -15,6 +15,7 @@ Unlike a one-shot chat response, FORKCAST preserves each stage, validates struct
 - **Scenario analysis:** explores optimistic, realistic, and pessimistic outcomes for every revised option.
 - **Decision integrity:** checks hard constraints and objectives against comparable estimates, computes supported fixed-cost baselines, and surfaces unknowns and conflicts alongside the recommendation.
 - **Inspectable reports:** includes the recommendation, score review, agent disagreements, risks, assumptions, uncertainties, scenarios, and next actions.
+- **Interactive decision intelligence:** compare strategy evidence, adjust weighted priorities, test ranking sensitivity, and explore financial or structured non-financial what-if cases without inference.
 - **Local-first inference and storage:** runs models through Ollama and stores decision history on the user's device.
 - **Live workflow:** streams stage progress, supports cancellation and failed-stage retry, and allows reports to be exported as Markdown or printed to PDF.
 
@@ -59,8 +60,9 @@ Set `SEARXNG_BASE_URL` in `.env` if your instance uses a different address. Sear
 3. Select **New decision** and describe the decision, context, objectives, constraints, and alternatives. Use **Structured measurements** for thresholds and facts that need an exact metric, unit, and month.
 4. Follow the six live stages. You can cancel an active run; completed stage outputs remain saved.
 5. Review the decision fork map and final report. Check whether the suggested strategy is conditional, and review the violated or unknown requirements, evidence conflicts, and remaining mitigations.
-6. Export the report as Markdown or use **Print / Save PDF**.
-7. Reopen, search, filter, edit, rerun, or delete saved decisions in **Decision history**.
+6. Open **Explore this decision** in a completed report. Use **Comparison** for saved evidence, **Decision matrix** to change priorities, **Sensitivity** to see weight thresholds, or **What-if** to change assumptions. Exploratory settings are stored separately in that browser. **Reset all exploratory settings** restores the original starting point.
+7. Export the saved report as Markdown or use **Print / Save PDF**.
+8. Reopen, search, filter, edit, rerun, or delete saved decisions in **Decision history**.
 
 ## Production
 

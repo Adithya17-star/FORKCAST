@@ -1,3 +1,6 @@
+import { decimalDistance, targetDifference } from '../backend/judge-requirements.js';
+import { measureKey } from '../backend/decision-measures.js';
+
 const statuses = {
   satisfied: 'Satisfied on current evidence', violated: 'Violated', unknown: 'Unknown', not_applicable: 'Not applicable',
   unresolved: 'Unresolved', partially_mitigated: 'Partially mitigated', deferred: 'Deferred', resolved: 'Resolved',
@@ -5,6 +8,7 @@ const statuses = {
 const stageNames = { strategist: 'Strategist', analyst: 'Analyst', devilsAdvocate: 'Devil’s Advocate', revision: 'Revision', simulator: 'Simulator', judge: 'Judge' };
 const numeric = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 15 });
 const quantity = (value, unit) => value == null ? 'Unknown' : `${numeric.format(value)} ${unit ?? '(unit unrecorded)'}`;
+export const formatQuantity = quantity;
 const month = (value) => value == null ? '' : ` at month ${value}`;
 const metric = (value) => value.replaceAll('_', ' ');
 const estimateLabel = {
@@ -14,6 +18,19 @@ const estimateLabel = {
   conflicting: 'Conflicting measurement',
   unreconciled: 'Unreconciled scenario estimate',
 };
+
+export function decisionCheckText(check, difference, unit, hypothetical = false) {
+  const status = hypothetical && check.status === 'satisfied' ? 'Satisfied under these assumptions' : statuses[check.status];
+  const result = [status ?? 'Unknown'];
+  if (check.value != null) result.push(quantity(check.value, unit));
+  if (difference) {
+    if (difference.kind === 'at_target') result.push('At target');
+    else if (difference.kind === 'strict_boundary') result.push('Value sits at a strict boundary');
+    else result.push(`${quantity(difference.value, unit)} ${difference.kind}`);
+  }
+  if (check.reason) result.push(check.reason);
+  return result.join(' · ');
+}
 
 export function judgePlanViewData(judge, simulation) {
   const differences = {
@@ -58,6 +75,25 @@ function cashFlowLine(check) {
   return `${heading} · opening ${amount(check.startingCapital)} · fixed costs ${amount(check.fixedExpenses)} · receipts ${amount(check.cashReceipts)} · additional costs ${amount(check.additionalExpenses)} · funding ${amount(check.fundingReceived)} · debt proceeds ${amount(check.debtProceeds)} · debt repayments ${amount(check.debtRepayments)} · ending cash ${amount(check.endingCash)}${revenue} · ${check.source === 'computed' ? 'supplied inputs' : 'modeled assumptions'}`;
 }
 
+export function scenarioEvidenceNotes(strategy, scenario, requirements) {
+  return (scenario.cashFlows ?? []).flatMap((row) => {
+    if (row.status !== 'reconciled') return [];
+    const key = measureKey({ ...row, metric: 'cash_reserve' });
+    const unreconciled = scenario.estimates.some((entry) => measureKey(entry) === key && entry.value === row.endingCash && entry.evidence === 'unreconciled');
+    const revised = strategy.estimates.filter((entry) => measureKey(entry) === key && entry.evidence === 'supported');
+    const missingChange = unreconciled && revised.length && revised.every((entry) => entry.value === revised[0].value) &&
+      row.endingCash !== revised[0].value && !scenario.reconciliations.some((entry) => measureKey(entry) === key);
+    if (!missingChange) return [];
+    const prior = revised[0].value;
+    const delta = quantity(decimalDistance(row.endingCash, prior), row.unit);
+    const unknownCheck = scenario.checks.some(({ requirementId, status }) => {
+      const requirement = requirements.get(requirementId);
+      return status === 'unknown' && requirement && measureKey(requirement) === key;
+    });
+    return [`Cash arithmetic reconciles to ${quantity(row.endingCash, row.unit)}${month(row.month)}. The ${delta} ${row.endingCash > prior ? 'increase' : 'decrease'} from the revised ${quantity(prior, row.unit)} needs a matching quantified explanation.${unknownCheck ? ' The reserve check remains Unknown.' : ''}`];
+  });
+}
+
 function calculationLine({ challengeId, status, claimed, computed, unit }) {
   const amount = (value) => unit ? quantity(value, unit) : value == null ? 'Unknown' : numeric.format(value);
   if (status === 'correct') return `${challengeId} · Arithmetic checked · ${amount(computed)}. This verifies the operation only.`;
@@ -82,8 +118,9 @@ export function assessmentViewData(assessment, strategyName) {
     const source = { supplied: 'supplied', computed: 'computed' }[check.source] ?? 'model estimate';
     const value = check.value == null ? '' : ` · ${quantity(check.value, requirement.unit)} (${source})`;
     const status = check.status === 'violated' && requirement.kind === 'objective' ? 'Objective shortfall' : statuses[check.status];
-    const gap = check.status === 'violated' ? Math.abs(check.value - requirement.value) : null;
-    const distance = gap === 0 ? ' · value sits at a strict boundary' : gap !== null ? ` · ${quantity(gap, requirement.unit)} from threshold` : '';
+    const gap = targetDifference(requirement, check);
+    const distance = gap?.kind === 'strict_boundary' ? ' · value sits at a strict boundary'
+      : gap && gap.kind !== 'at_target' ? ` · ${quantity(gap.value, requirement.unit)} ${gap.kind}` : '';
     return {
       id: check.requirementId, status: check.status,
       text: `${requirement.kind === 'hard' ? 'Hard constraint' : 'Objective'} · ${requirement.label} (${threshold}) — ${status}${value}${distance}${check.reason ? `. ${check.reason}` : ''}`,
@@ -126,6 +163,7 @@ export function assessmentViewData(assessment, strategyName) {
         checks: scenario.checks.map(checkRow),
         estimates: assessment.version >= 5 ? scenario.estimates.map(estimateLine) : [],
         cashFlows: (scenario.cashFlows ?? []).map(cashFlowLine),
+        evidenceNotes: scenarioEvidenceNotes(item, scenario, requirements),
         reconciliations: scenario.reconciliations.map((entry) => `${metric(entry.metric)} changes from ${quantity(entry.baseline, entry.unit)} to ${quantity(entry.value, entry.unit)}${month(entry.month)} · ${entry.explanation}`),
       })),
       findings: findings.filter((entry) => entry.strategyIds.includes(item.strategyId)),
@@ -148,6 +186,6 @@ export function assessmentMarkdown(view) {
     section('Critical unknowns', view.criticalUnknowns) + section('Integrity findings', checks(view.findings)) +
     view.strategies.map((strategy) => `### ${strategy.name}\n\n**Hard constraint compliance:** ${strategy.complianceText}\n\n${bullets([
       ...checks(strategy.checks), ...strategy.estimates, ...strategy.cashFlows, ...checks(strategy.challenges),
-      ...strategy.scenarios.flatMap((scenario) => [...checks(scenario.checks), ...scenario.estimates, ...scenario.cashFlows, ...scenario.reconciliations].map((text) => `${scenario.type} · ${text}`)),
+      ...strategy.scenarios.flatMap((scenario) => [...checks(scenario.checks), ...scenario.estimates, ...scenario.cashFlows, ...scenario.reconciliations, ...(scenario.evidenceNotes ?? [])].map((text) => `${scenario.type} · ${text}`)),
     ])}\n\n`).join('');
 }

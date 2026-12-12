@@ -1,6 +1,13 @@
-import React from 'react';
+import React, { useId } from 'react';
 
 const emptyMeasurement = { metric: '', value: '', unit: '', month: '' };
+const suggestions = [
+  ['cash_reserve', 'Ending cash balance'], ['starting_capital', 'Available opening cash'],
+  ['monthly_fixed_expenses', 'Fixed costs per month'], ['cash_receipts', 'Cumulative cash received'],
+  ['additional_expenses', 'Cumulative costs beyond fixed expenses'], ['recognized_revenue', 'Revenue recognized separately from receipts'],
+  ['monthly_revenue', 'Revenue in the specified month'], ['decision_horizon', 'Length of the decision in months'],
+  ['latency', 'Response time'], ['delivery_time', 'Delivery duration'],
+];
 
 export function serializeMeasures(measures) {
   const format = (row) => {
@@ -16,13 +23,23 @@ function MeasureInput({ name, update, ...attributes }) {
 }
 
 export default function DecisionMeasuresFields({ measures, onChange }) {
+  const metricList = useId();
   const groups = [
     { key: 'facts', title: 'Supplied facts', button: 'Add fact', initial: emptyMeasurement },
     { key: 'requirements', title: 'Hard constraints and objectives', button: 'Add requirement', initial: { ...emptyMeasurement, label: '', kind: 'hard', operator: '>=', scope: 'strategy' } },
   ];
   return <details className="measure-fields" open={Boolean(measures.facts.length || measures.requirements.length) || undefined}>
     <summary>Structured measurements (optional)</summary>
-    <p>Use the same metric, unit and month for values you want to compare. Leave month empty when the value has no time horizon.</p>
+    <p>Keep metric, unit, and month identical for values you want to compare. Use a month only when the value applies to that period.</p>
+    <details className="measurement-guide"><summary>Measurement examples</summary>
+      <ul>
+        <li>Set a cash reserve target with metric <code>cash_reserve</code>, unit <code>INR</code>, operator ≥, and month 6.</li>
+        <li>Record starting capital with metric <code>starting_capital</code> and leave month empty.</li>
+        <li>Record cumulative cash received with <code>cash_receipts</code> through the relevant month. Record revenue separately.</li>
+        <li>For a delivery constraint, use <code>delivery_time</code>, unit <code>days</code>, and operator ≤.</li>
+      </ul>
+    </details>
+    <datalist id={metricList}>{suggestions.map(([value, label]) => <option key={value} value={value} label={label} />)}</datalist>
     {groups.map(({ key, title, button, initial }) => {
       const rows = measures[key];
       const setRows = (next) => onChange({ ...measures, [key]: next });
@@ -32,10 +49,10 @@ export default function DecisionMeasuresFields({ measures, onChange }) {
           const set = (field) => (value) => setRows(rows.map((item, position) => position === index ? { ...item, [field]: value } : item));
           return <div key={row.id ?? index} className="measure-row">
             {key === 'requirements' && <MeasureInput name="Label" required maxLength={160} value={row.label} update={set('label')} />}
-            <MeasureInput name="Metric" required maxLength={48} pattern="[a-z][a-z0-9_]*" placeholder="cash_reserve" value={row.metric} update={set('metric')} />
+            <MeasureInput name="Metric" list={metricList} title="Use a suggested metric or a lowercase identifier such as cash_reserve." required maxLength={48} pattern="[a-z][a-z0-9_]*" placeholder="cash_reserve" value={row.metric} update={set('metric')} />
             <MeasureInput name="Unit" required maxLength={24} placeholder="INR" value={row.unit} update={set('unit')} />
             <MeasureInput name="Value" required type="number" min={-1e12} max={1e12} step="any" value={row.value} update={set('value')} />
-            <MeasureInput name="Month" type="number" min={1} max={600} value={row.month ?? ''} update={set('month')} />
+            <MeasureInput name="Month" title="Enter the month number the value covers. Leave blank for an unscoped value." type="number" min={1} max={600} value={row.month ?? ''} update={set('month')} />
             {key === 'requirements' && <>
               <label>Kind<select className="text-input" value={row.kind} onChange={(event) => set('kind')(event.target.value)}><option value="hard">Hard constraint</option><option value="objective">Objective</option></select></label>
               <label>Operator<select className="text-input" value={row.operator} onChange={(event) => set('operator')(event.target.value)}>{['>=', '>', '<=', '<', '='].map((operator) => <option key={operator}>{operator}</option>)}</select></label>

@@ -17,7 +17,7 @@ function projections(item, texts, horizon) {
   return [...authored, ...parsed.filter((item) => !authored.some((value) => measureKey(value) === measureKey(item) && value.value === item.value))];
 }
 
-function read(entries, requirement) {
+export function assessRequirement(entries, requirement) {
   const comparable = entries.filter((entry) => entry.source !== 'target' && measureKey(entry) === measureKey(requirement));
   if (!comparable.length) return { status: 'unknown', value: null, reason: entries.some((entry) => entry.metric === requirement.metric) ? 'Unit or time horizon differs or is missing.' : 'No matching value was supplied or projected.' };
   if (comparable.some((entry) => entry.value !== comparable[0].value)) return { status: 'unknown', value: null, reason: 'Conflicting values for the same unit and month.' };
@@ -81,8 +81,8 @@ function checkComparisons(analyst, strategies, estimates, requirements, add) {
     const left = estimates.get(claim.leftStrategyId);
     const right = estimates.get(claim.rightStrategyId);
     const ids = [claim.leftStrategyId, claim.rightStrategyId].filter((id) => estimates.has(id));
-    const a = left && read(left, claim);
-    const b = right && read(right, claim);
+    const a = left && assessRequirement(left, claim);
+    const b = right && assessRequirement(right, claim);
     const label = `${metricLabel(claim.metric)} comparison between ${claim.leftStrategyId} and ${claim.rightStrategyId}`;
     if (a?.value == null || b?.value == null || left === right) add('unsupported_comparison', `Unverified ${label}. Comparable values, units and months are required.`, ids);
     else if (!fits(a.value, claim.operator, b.value)) add('incorrect_comparison', `Incorrect ${label}: ${a.value} ${claim.operator} ${b.value} is false (${claim.unit}${claim.month ? `, month ${claim.month}` : ''}).`, ids);
@@ -163,7 +163,7 @@ export function evaluateDecision(input, outputs = {}) {
     }
   }
   const baselineChecks = requirements.filter((item) => item.scope === 'baseline').map((item) => ({
-    requirementId: item.id, ...read(measures.facts, item),
+    requirementId: item.id, ...assessRequirement(measures.facts, item),
   }));
   checkComparisons(outputs.analyst, original, originalEstimates, strategyRequirements, (...args) => add('analyst', ...args));
   const challenges = challengeEvidence(outputs, measures, (code, message, ids) => add(code === 'unverified_resolution' ? 'revision' : 'devilsAdvocate', code, message, ids), cashFlowIntegrity);
@@ -193,7 +193,7 @@ export function evaluateDecision(input, outputs = {}) {
     forecastIssues(estimates, strategyRequirements, (code, message) => add(outputs.revision ? 'revision' : 'strategist', code, message, [strategyId]));
     const checks = requirements.map((item) => ({ requirementId: item.id, ...(item.scope === 'baseline'
       ? { status: 'not_applicable', value: null, reason: 'Evaluated once against the supplied baseline.' }
-      : read(estimates, item)) }));
+      : assessRequirement(estimates, item)) }));
     const scenarios = (outputs.simulator?.scenarios ?? []).flatMap((scenario) => {
       const outcome = scenario.strategyOutcomes?.find((item) => item.strategyId === strategyId);
       if (!outcome) return [];
@@ -228,7 +228,7 @@ export function evaluateDecision(input, outputs = {}) {
       }
       return {
         type: scenario.type, estimates: scenarioEstimates, reconciliations, ...(cashFlows.length ? { cashFlows } : {}),
-        checks: strategyRequirements.map((item) => ({ requirementId: item.id, ...read(scenarioEstimates, item) })),
+        checks: strategyRequirements.map((item) => ({ requirementId: item.id, ...assessRequirement(scenarioEstimates, item) })),
       };
     });
     for (const risk of outputs.judge?.recommendedStrategyId === strategyId ? outputs.judge.riskAnalysis ?? [] : []) {

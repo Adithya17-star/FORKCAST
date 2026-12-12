@@ -14,8 +14,8 @@ export function StrategyAssessment({ strategy, compact = false }) {
     <AssessmentList items={strategy.cashFlows} />
     <AssessmentList items={strategy.challenges} />
     {compact && <AssessmentList items={strategy.findings} />}
-    {strategy.scenarios.map(({ type, checks, estimates, cashFlows, reconciliations }) => (checks.length > 0 || estimates.length > 0 || cashFlows.length > 0 || reconciliations.length > 0) && (
-      <div key={type} className="scenario-integrity"><b>{type}</b><AssessmentList items={[...checks, ...(!compact ? estimates : []), ...cashFlows, ...reconciliations]} /></div>
+    {strategy.scenarios.map(({ type, checks, estimates, cashFlows, reconciliations, evidenceNotes }) => (checks.length > 0 || estimates.length > 0 || cashFlows.length > 0 || reconciliations.length > 0) && (
+      <div key={type} className="scenario-integrity"><b>{type}</b><AssessmentList items={[...checks, ...(!compact ? estimates : []), ...cashFlows, ...reconciliations, ...evidenceNotes]} /></div>
     ))}
   </div>;
 }

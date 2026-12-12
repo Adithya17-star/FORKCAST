@@ -76,6 +76,10 @@ The versioned store contains safe UI settings and decision records. A decision r
 
 The React client provides the command center, decision form, SSE-backed live workspace, data-derived fork map, final report, history, and settings. The workspace, map, final report, browser print layout, and Markdown export format the same assessment. Reports expose source links and research status when available. The browser never receives server environment variables.
 
+Completed decisions also expose an exploratory decision intelligence workspace. The matrix uses the saved Analyst score, determinate structured objectives, and user-entered scores as separately labeled inputs. Scores with positive weight require complete values per strategy. Sensitivity varies one normalized weight and preserves the proportions of all other weights. Feasibility uses recorded hard checks and remains separate from preference. What-if calculations share the pure cash reconciliation and requirement comparison functions with the backend. Cumulative cash assumptions are scoped to a currency and month. Requirement dates stay explicit, and time-dependent values are not extrapolated.
+
+Exploratory settings are keyed by decision, completed run and integrity version. They are sanitized and bounded in versioned browser storage, separate from the local JSON store. Original reports and exports contain recorded evidence only. Calculation views do not send exploratory inputs to the API or model.
+
 ## Trust boundaries and limitations
 
 FORKCAST is designed for one local user and binds to `127.0.0.1`; it does not implement authentication or multi-user access control. Ollama URL and model are user-editable local settings, and credentials are disallowed in the URL. SearXNG queries may be forwarded to configured search providers. Inference results and retrieved external material are not guaranteed to be correct. Simulated scenarios are model-generated possibilities, not calibrated forecasts.
