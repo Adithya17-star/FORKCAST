@@ -1,4 +1,7 @@
 import { isIP } from 'node:net';
+import { lookup as resolveAddress } from 'node:dns/promises';
+import { Agent } from 'undici';
+import { serviceBaseUrl } from './service-url.js';
 
 const MAX_RESULTS = 5;
 const MAX_CONTENT_CHARS = 12000;
@@ -15,13 +18,47 @@ export function unavailableResearch() {
   };
 }
 
+function isPublicAddress(address) {
+  const family = isIP(address);
+  if (family === 4) {
+    const [a, b, c] = address.split('.').map(Number);
+    return !(a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && (b === 168 || (b === 0 && [0, 2].includes(c)) || (b === 88 && c === 99))) ||
+      (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+      (a === 203 && b === 0 && c === 113));
+  }
+  if (family !== 6 || address.includes('%')) return false;
+  const host = new URL(`http://[${address}]/`).hostname.slice(1, -1);
+  const [first, second] = host.split(':').map((part) => Number.parseInt(part || '0', 16));
+  return (first & 0xe000) === 0x2000 && first !== 0x2002 &&
+    !(first === 0x2001 && (second < 0x0200 || second === 0x0db8)) && first !== 0x3fff;
+}
+
+// The socket consumes this result directly. A separate preflight lookup would
+// leave another resolution between the policy check and the connection.
+export function publicResearchLookup(resolve = resolveAddress) {
+  return (hostname, options, callback) => {
+    Promise.resolve().then(() => resolve(hostname, { all: true })).then((addresses) => {
+      if (!addresses.length || addresses.some(({ address, family }) => isIP(address) !== family || !isPublicAddress(address))) {
+        return callback(new Error('Research hostname has no exclusively public addresses.'));
+      }
+      const matches = options.family ? addresses.filter(({ family }) => family === options.family) : addresses;
+      if (!matches.length) return callback(new Error('Research hostname has no public address for the requested family.'));
+      if (options.all) return callback(null, matches);
+      return callback(null, matches[0].address, matches[0].family);
+    }, () => callback(new Error('Research hostname could not be resolved.')));
+  };
+}
+
 function isPublicWebUrl(value) {
   try {
     const url = new URL(value);
     if (!['http:', 'https:'].includes(url.protocol)) return false;
     if (url.username || url.password) return false;
 
-    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$|\.$/g, '');
+    if (isIP(host)) return isPublicAddress(host);
 
     if (
       host === 'localhost' ||
@@ -30,24 +67,6 @@ function isPublicWebUrl(value) {
       host.endsWith('.internal') ||
       !host.includes('.')
     ) return false;
-
-    const ipVersion = isIP(host);
-    if (ipVersion === 4) {
-      const octets = host.split('.').map(Number);
-      const [a, b] = octets;
-      if (
-        a === 0 || a === 10 || a === 127 ||
-        a >= 224 || (a === 169 && b === 254) ||
-        (a === 172 && b >= 16 && b <= 31) ||
-        (a === 192 && b === 168) ||
-        (a === 100 && b >= 64 && b <= 127)
-      ) return false;
-    }
-    if (ipVersion === 6 && (
-      host === '::1' || host === '::' ||
-      host.startsWith('fc') || host.startsWith('fd') ||
-      host.startsWith('fe80:')
-    )) return false;
 
     return true;
   } catch {
@@ -119,18 +138,19 @@ function extractPageText(html) {
     .slice(0, MAX_CONTENT_CHARS);
 }
 
-async function retrievePage(source, signal) {
+async function retrievePage(source, signal, request, dispatcher) {
   if (!isPublicWebUrl(source.url)) {
     return { ...source, contentStatus: 'rejected_url', content: '' };
   }
 
   try {
-    const response = await fetch(source.url, {
+    const response = await request(source.url, {
       headers: {
         Accept: 'text/html, text/plain;q=0.9',
         'User-Agent': 'FORKCAST-Research/1.0',
       },
       redirect: 'manual',
+      dispatcher,
       signal: AbortSignal.any([
         signal ?? new AbortController().signal,
         AbortSignal.timeout(PAGE_TIMEOUT_MS),
@@ -172,8 +192,10 @@ async function retrievePage(source, signal) {
 }
 
 export class SearxngResearch {
-  constructor(baseUrl = process.env.SEARXNG_BASE_URL || 'http://127.0.0.1:8080') {
-    this.baseUrl = baseUrl.replace(/\/+$/, '');
+  constructor(baseUrl = process.env.SEARXNG_BASE_URL || 'http://127.0.0.1:8080', { request = fetch, resolve } = {}) {
+    this.baseUrl = serviceBaseUrl(baseUrl);
+    this.request = request;
+    this.dispatcher = new Agent({ connect: { lookup: publicResearchLookup(resolve) } });
   }
 
   async search({ title, question, signal } = {}) {
@@ -185,24 +207,28 @@ export class SearxngResearch {
       .replace(/\s+/g, ' ')
       .slice(0, 280);
 
-    if (!query) return unavailableResearch();
+    if (!query || !this.baseUrl) return unavailableResearch();
 
     try {
       const url = new URL(`${this.baseUrl}/search`);
       url.searchParams.set('q', query);
       url.searchParams.set('format', 'json');
 
-      const response = await fetch(url, {
+      const response = await this.request(url, {
         headers: { Accept: 'application/json' },
+        redirect: 'error',
         signal: AbortSignal.any([
           signal ?? new AbortController().signal,
           AbortSignal.timeout(SEARCH_TIMEOUT_MS),
         ]),
       });
 
-      if (!response.ok) throw new Error(`SearXNG returned HTTP ${response.status}`);
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`SearXNG returned HTTP ${response.status}`);
+      }
 
-      const payload = await response.json();
+      const payload = JSON.parse(await readLimitedBody(response, MAX_RESPONSE_BYTES));
       const seen = new Set();
       const sources = [];
 
@@ -211,7 +237,7 @@ export class SearxngResearch {
 
         try {
           const parsed = new URL(result.url);
-          if (!isPublicWebUrl(parsed.href)) continue;
+          if (!isPublicWebUrl(parsed.href) || parsed.href.length > 1000) continue;
 
           const normalizedUrl = parsed.href;
           if (seen.has(normalizedUrl)) continue;
@@ -219,7 +245,7 @@ export class SearxngResearch {
 
           sources.push({
             title: String(result.title || 'Untitled source').slice(0, 180),
-            url: normalizedUrl.slice(0, 1000),
+            url: normalizedUrl,
             domain: parsed.hostname.slice(0, 100),
             snippet: String(result.content || result.snippet || '').slice(0, 450),
           });
@@ -229,7 +255,7 @@ export class SearxngResearch {
       }
 
       const retrievedSources = await Promise.all(
-        sources.map((source) => retrievePage(source, signal))
+        sources.map((source) => retrievePage(source, signal, this.request, this.dispatcher))
       );
 
       const retrievedCount = retrievedSources.filter(
@@ -248,7 +274,7 @@ export class SearxngResearch {
       if (signal?.aborted) {
         throw Object.assign(new Error('Analysis cancelled.'), { code: 'CANCELLED' });
       }
-      console.warn('[forkcast-research] Search unavailable:', error.message);
+      console.warn('[forkcast-research] Search unavailable.');
       return unavailableResearch();
     }
   }

@@ -68,3 +68,14 @@ test('Markdown confidence displays versioned ratios as percentages and leaves hi
   const current = { ...record, integrityVersion: 3, report: { ...record.report, confidence: { ...record.report.confidence, score: 0.85 } } };
   assert.match(reportMarkdown(current), /Confidence: medium \(85\/100\)/);
 });
+
+test('Markdown exports available research and safe source links from saved evidence', () => {
+  const report = { ...record.report, research: { status: 'available', note: 'One public page was retrieved.', sources: [
+    { title: 'Research brief', url: 'https://research.example/brief', contentStatus: 'retrieved', snippet: 'A bounded excerpt.' },
+    { title: 'Historical URL', url: 'javascript:alert(1)', contentStatus: 'snippet_only' },
+  ] } };
+  const markdown = reportMarkdown({ ...record, report });
+  assert.match(markdown, /External research was used/);
+  assert.match(markdown, /Research brief.*https:\/\/research\.example\/brief.*page retrieved/);
+  assert.doesNotMatch(markdown, /javascript:/i);
+});

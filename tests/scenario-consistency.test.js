@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { completeDisagreement, scenarioComparisonInputs, scenarioConsistencyIssues } from '../backend/scenario-consistency.js';
+import { completeDisagreement, scenarioActivityCatalog, scenarioComparisonInputs, scenarioConsistencyIssues } from '../backend/scenario-consistency.js';
 import { judgeComplianceIssues } from '../backend/decision-integrity.js';
 
 const strategies = [
@@ -43,6 +43,27 @@ test('identical values require an evidenced unchanged driver while qualitative c
   assert.ok(scenarioConsistencyIssues(realistic, strategies, prior, {}).some((issue) => issue.includes('unchangedProjections')));
   realistic.strategyOutcomes[0].outcome = optimistic.strategyOutcomes[0].outcome;
   assert.ok(scenarioConsistencyIssues(realistic, strategies, prior, {}).some((issue) => issue.includes('consequence distinct')));
+});
+
+test('consulting services stay in scope for a documented hybrid and foreign references stay guarded', () => {
+  const options = [
+    ...strategies,
+    { id: 'hybrid', title: 'Hybrid growth', description: 'Integrates immediate consulting revenue with phased product development.' },
+  ];
+  const risk = 'Delays in software consulting services could leave the hybrid short of cash.';
+  const hybrid = scenario('optimistic', item('Pilot bookings increase.', { strategyId: 'hybrid', risks: [risk] }));
+  assert.deepEqual(scenarioConsistencyIssues(hybrid, options, [], {}), []);
+  assert.deepEqual(scenarioActivityCatalog(options).at(-1).activities, ['consulting']);
+  hybrid.strategyOutcomes[0].strategyId = 'product';
+  assert.match(scenarioConsistencyIssues(hybrid, options, [], {})[0], /risks references an unrelated activity/);
+  hybrid.strategyOutcomes[0].sharedActivities = [{
+    strategyId: 'services', activity: 'consulting revenue', relationship: 'Consulting contracts fund the product pilot through a shared budget.',
+  }];
+  assert.deepEqual(scenarioConsistencyIssues(hybrid, options, [], {}), []);
+  hybrid.strategyOutcomes[0].strategyId = 'hybrid';
+  hybrid.strategyOutcomes[0].risks = ['Consulting practice lacks signed customers.'];
+  hybrid.strategyOutcomes[0].sharedActivities = [];
+  assert.match(scenarioConsistencyIssues(hybrid, options, [], {})[0], /risks references an unrelated activity of services/);
 });
 
 test('Judge cannot use an optimistic amount as a realistic result or accept a dangling explanation', () => {

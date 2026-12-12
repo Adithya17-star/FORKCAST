@@ -52,6 +52,8 @@ function validDecision(record) {
   if (record.integrityVersion !== undefined && decisionIntegrityIssues(record, {
     allowLegacyChallengeCoverage: true,
     allowLegacyObjectiveMismatch: true,
+    allowHistoricalScenarioLanguage: true,
+    allowHistoricalStrategyRows: true,
   }).length) return false;
   return true;
 }
@@ -111,7 +113,7 @@ export class JsonStore {
     const write = async () => {
       const tempPath = `${this.filePath}.${randomUUID()}.tmp`;
       const content = JSON.stringify(this.data, null, 2);
-      await fs.writeFile(tempPath, content, { encoding: 'utf8', mode: 0o600 });
+      await fs.writeFile(tempPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
       try { await atomicRename(tempPath, this.filePath); }
       catch (error) { await fs.rm(tempPath, { force: true }); throw error; }
     };

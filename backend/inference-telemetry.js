@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import { atomicRename } from './store.js';
 
 const stages = new Set(['strategist', 'analyst', 'devilsAdvocate', 'revision', 'simulator', 'judge']);
@@ -13,6 +14,9 @@ const failures = new Set([
 const stops = new Set(['stop', 'length', 'tool_calls', 'load', 'unload']);
 const repairTypes = new Set(['outcome-only', 'scenario-fields', 'full-response']);
 const repairOutcomes = new Set(['succeeded', 'failed', 'fallback-used', 'cancelled', 'interrupted']);
+const scenarioIssueCodes = new Set(['structure', 'outcome-detail', 'missing-detail', 'foreign-activity', 'shared-activity',
+  'repeated-outcome', 'unchanged-driver', 'unsupported-ranking', 'measurement']);
+const safeScenarioCodes = (codes) => [...new Set(Array.isArray(codes) ? codes.filter((code) => scenarioIssueCodes.has(code)) : [])];
 const checkpointStatuses = new Set(['hit', 'miss', 'invalidated', 'unavailable']);
 const positive = (value) => Number.isFinite(value) && value >= 0 ? value : null;
 const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -49,6 +53,10 @@ function cleanRun(row) {
       components: item.components.slice(0, maxComponents).map((component) => ({
         ...timingFields(component), component: id(component.component),
         repairType: oneOf(repairTypes, component.repairType), repairOutcome: oneOf(repairOutcomes, component.repairOutcome),
+        ...(component.validationIssues ? { validationIssues: {
+          initial: safeScenarioCodes(component.validationIssues.initial),
+          'semantic-repair': safeScenarioCodes(component.validationIssues['semantic-repair']),
+        } } : {}),
         ...(component.checkpointStatus ? { checkpointStatus: oneOf(checkpointStatuses, component.checkpointStatus) } : {}),
         requests: component.requests.slice(0, maxRequests).map(requestFields),
       })),
@@ -160,6 +168,13 @@ class RunTelemetry {
     if (this.component?.status !== 'running') return;
     this.component.repairType = oneOf(repairTypes, type);
     this.component.repairOutcome = oneOf(repairOutcomes, outcome);
+    this.changed();
+  }
+
+  validation(phase, diagnostics) {
+    if (this.component?.status !== 'running' || !['initial', 'semantic-repair'].includes(phase)) return;
+    this.component.validationIssues ??= { initial: [], 'semantic-repair': [] };
+    this.component.validationIssues[phase] = safeScenarioCodes(diagnostics.map(({ code }) => code));
     this.changed();
   }
 
@@ -282,14 +297,14 @@ export class InferenceTelemetryStore {
   }
 
   async persist() {
-    const temporary = `${this.file}.tmp`;
     while (this.dirty) {
+      const temporary = `${this.file}.${randomUUID()}.tmp`;
       this.dirty = false;
       try {
         const content = JSON.stringify({ version: 1, runs: this.runs });
         if (Buffer.byteLength(content) > maxFileBytes) throw new Error('Telemetry storage limit reached');
         await fs.mkdir(this.directory, { recursive: true });
-        await fs.writeFile(temporary, content, { encoding: 'utf8', mode: 0o600 });
+        await fs.writeFile(temporary, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
         await atomicRename(temporary, this.file);
       } catch {
         await fs.rm(temporary, { force: true }).catch(() => {});

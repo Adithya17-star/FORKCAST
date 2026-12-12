@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { atomicRename } from './store.js';
 
 const fileVersion = 1;
@@ -77,10 +77,10 @@ export class ComponentCheckpointStore {
       if (!active()) return;
       const next = new Map(this.entries);
       if (!change(next)) return;
-      const temporary = `${this.file}.tmp`;
+      const temporary = `${this.file}.${randomUUID()}.tmp`;
       try {
         await fs.mkdir(path.dirname(this.file), { recursive: true });
-        await fs.writeFile(temporary, JSON.stringify({ version: fileVersion, entries: [...next.values()] }), { mode: 0o600 });
+        await fs.writeFile(temporary, JSON.stringify({ version: fileVersion, entries: [...next.values()] }), { mode: 0o600, flag: 'wx' });
         if (!active()) return;
         await atomicRename(temporary, this.file);
         if (active()) this.entries = next;

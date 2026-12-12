@@ -1,6 +1,6 @@
 # FORKCAST REST API
 
-The API is available under `/api`. During development, Vite proxies requests to Express on port `3001`; the production server serves both the client and API. Request and response bodies are JSON unless a live event stream is specified. Request bodies are limited to 32 KB.
+The API is available under `/api`. During development, Vite proxies requests to Express on port `3001`. The production server serves both the client and API. Requests use loopback host headers and, when supplied, matching browser origins. Request and response bodies are JSON unless a live event stream is specified. Request bodies are limited to 32 KB and use uncompressed JSON.
 
 ## Health and configuration
 
@@ -24,7 +24,7 @@ Example settings update:
 }
 ```
 
-The per-request Ollama timeout defaults to 300,000 ms and can be set in Settings or overridden for the server process with `OLLAMA_TIMEOUT_MS` (clamped to 10,000–600,000 ms). An explicit environment override takes precedence over the saved timeout when the store is opened.
+The per-request Ollama timeout defaults to 300,000 ms and can be set in Settings or overridden for the server process with `OLLAMA_TIMEOUT_MS` (clamped to 10,000–600,000 ms). An explicit environment override takes precedence over the saved timeout when the store is opened. A timeout ends the request. Check that the configured Ollama service is responsive and the selected model is available, then use **Retry failed stage** to resume at the failed boundary.
 
 ## Decisions
 

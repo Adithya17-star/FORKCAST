@@ -40,7 +40,7 @@ The workflow passes bounded research context to agents as untrusted source mater
 - SearXNG is optional and defaults to `http://127.0.0.1:8080`.
 - At most five search results are retained.
 - Retrieved page content and response sizes are bounded; requests have timeouts.
-- Redirects are not followed and private, loopback, link-local, and local host targets are rejected.
+- Public page retrieval checks literal addresses and every DNS answer. The socket receives the checked answers directly. Private and special-use addresses are rejected, and redirects are left unfollowed.
 - Research status, retrieval time, source metadata, snippets, and retrieval status are persisted in the report.
 - External source material is not independently verified. It is evidence for human review, not ground truth.
 
@@ -83,3 +83,5 @@ Exploratory settings are keyed by decision, completed run and integrity version.
 ## Trust boundaries and limitations
 
 FORKCAST is designed for one local user and binds to `127.0.0.1`; it does not implement authentication or multi-user access control. Ollama URL and model are user-editable local settings, and credentials are disallowed in the URL. SearXNG queries may be forwarded to configured search providers. Inference results and retrieved external material are not guaranteed to be correct. Simulated scenarios are model-generated possibilities, not calibrated forecasts.
+
+The API accepts loopback host headers and matching browser origins. Ollama and SearXNG may be deliberately configured on private networks and are contacted at their configured endpoints without following redirects. The local operating system protects the decision store and checkpoint contents from other processes with file access.

@@ -1,3 +1,4 @@
+import { serviceBaseUrl } from './service-url.js';
 import { Agent } from 'undici';
 export class OllamaError extends Error {
   constructor(message, code = 'OLLAMA_ERROR', status = 503) {
@@ -8,7 +9,11 @@ export class OllamaError extends Error {
   }
 }
 
-function normalizedBase(value) { return value.replace(/\/+$/, ''); }
+function normalizedBase(value) {
+  const base = serviceBaseUrl(value);
+  if (base) return base;
+  throw new OllamaError('Set a valid HTTP(S) Ollama base URL in Settings.', 'OLLAMA_UNAVAILABLE', 503);
+}
 function canonicalModel(value) { return value.includes(':') ? value : `${value}:latest`; }
 
 function responseObject(response) {
@@ -214,12 +219,13 @@ export class OllamaClient {
       const response = await this.fetch(url, {
         ...options,
         dispatcher: this.dispatcher,
+        redirect: 'error',
         signal: controller.signal,
         headers: { 'content-type': 'application/json', ...options.headers },
       });
       if (!response.ok) {
-        const detail = await response.text().catch(() => '');
-        throw new OllamaError(`Ollama returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 280)}` : ''}`, 'OLLAMA_HTTP', 503);
+        await response.body?.cancel();
+        throw new OllamaError(`Ollama returned HTTP ${response.status}.`, 'OLLAMA_HTTP', 503);
       }
       const body = await response.json();
       if (controller.signal.aborted) throw controller.signal.reason;
@@ -233,9 +239,6 @@ export class OllamaClient {
       name: error?.name ?? 'UnknownError',
       code: error?.code ?? null,
       causeCode: error?.cause?.code ?? null,
-      message: String(error?.message ?? 'Unknown error').slice(0, 500),
-      causeMessage: String(error?.cause?.message ?? '').slice(0, 500),
-      url: `${normalizedBase(settings.ollamaBaseUrl)}${path}`,
     }));
 
     throw new OllamaError('Cannot reach Ollama. Start Ollama locally and check the connection URL in Settings.', 'OLLAMA_UNAVAILABLE', 503);

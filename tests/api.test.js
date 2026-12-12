@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { get } from 'node:http';
 import { createApp } from '../backend/server.js';
 import { InferenceTelemetryStore } from '../backend/inference-telemetry.js';
 
@@ -38,6 +39,26 @@ async function withApi(t) {
   const base = `http://127.0.0.1:${server.address().port}/api`;
   return { base, store, telemetry };
 }
+
+test('the loopback API rejects unexpected hosts, cross-origin requests, and malformed bodies', async (t) => {
+  const { base } = await withApi(t);
+  const request = (headers) => new Promise((resolve, reject) => {
+    get(`${base}/health`, { headers }, (response) => { response.resume(); resolve(response); }).on('error', reject);
+  });
+  assert.equal((await request({ Host: 'unrelated.example' })).statusCode, 403);
+  assert.equal((await request({ Origin: 'https://unrelated.example' })).statusCode, 403);
+  assert.equal((await request({ Origin: 'null' })).statusCode, 403);
+  assert.equal((await request({ 'Sec-Fetch-Site': 'cross-site' })).statusCode, 403);
+  const local = await request({ Origin: new URL(base).origin });
+  assert.equal(local.statusCode, 200);
+  assert.equal(local.headers['cross-origin-resource-policy'], 'same-origin');
+  const post = (body, headers = {}) => fetch(`${base}/decisions`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body,
+  });
+  assert.equal((await post('{')).status, 400);
+  assert.equal((await post(JSON.stringify({ data: 'a'.repeat(33_000) }))).status, 413);
+  assert.equal((await post('{}', { 'Content-Encoding': 'gzip' })).status, 415);
+});
 
 test('API validates requests, exposes safe settings, and supports decision lifecycle endpoints', async (t) => {
   const { base } = await withApi(t);

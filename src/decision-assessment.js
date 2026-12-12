@@ -133,7 +133,19 @@ export function assessmentViewData(assessment, strategyName) {
     ...(item.month === cash.horizon ? [`Additional spending capacity while preserving the minimum reserve · ${quantity(item.additionalSpendingCapacity, cash.unit)}`] : []),
   ]).flat() ?? [];
   if (cash && !cash.horizon) fixedCostLines.push('Decision horizon · Unknown');
-  const findings = assessment.findings.map((item) => ({ ...item, text: `${stageNames[item.stage]} · ${item.message}` }));
+  const groups = new Map();
+  for (const { stage, code, message, strategyIds } of assessment.findings) {
+    const key = JSON.stringify([stage, code, message]);
+    if (!groups.has(key)) groups.set(key, { stage, code, message, ids: new Set(), decisionWide: false });
+    const group = groups.get(key);
+    if (!strategyIds.length) group.decisionWide = true;
+    for (const id of strategyIds) group.ids.add(id);
+  }
+  const findings = [...groups.values()].map(({ stage, code, message, ids, decisionWide }) => {
+    const strategyIds = [...ids];
+    const scope = strategyIds.length ? ` · Strategies: ${strategyIds.map(strategyName).join(', ')}` : '';
+    return { stage, code, message, strategyIds, decisionWide, text: `${stageNames[stage]} · ${message}${scope}` };
+  });
   const challenges = assessment.challenges.map((item) => ({
     ...item,
     text: `${item.challengeId} · ${item.disposition ?? 'awaiting review'} · ${statuses[item.status]}${item.evidence ? `. ${item.evidenceSource === 'computed' ? 'Computed evidence' : 'Model-reported mitigation'} · ${item.evidence}` : ''}`,

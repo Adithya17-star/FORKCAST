@@ -12,3 +12,7 @@ npm-debug.log*
 # Local backups and diagnostic logs
 *.backup-*
 *.log
+FORKCAST-*-Benchmark*.json
+FORKCAST-*-Telemetry.json
+FORKCAST-*-Checkpoints.json
+forkcast.json.invalid-*

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { serviceBaseUrl } from './service-url.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const projectRoot = path.resolve(here, '..');
@@ -28,10 +29,12 @@ export function loadRuntimeConfig({ env = process.env, envFile = path.join(proje
   const timeout = Number(values.OLLAMA_TIMEOUT_MS);
   const timeoutOverrideMs = Number.isFinite(timeout) && timeout > 0
     ? Math.max(10_000, Math.min(600_000, Math.round(timeout))) : null;
+  const ollamaBaseUrl = serviceBaseUrl(values.OLLAMA_BASE_URL || defaultStoreSettings.ollamaBaseUrl);
+  if (!ollamaBaseUrl) throw new Error('OLLAMA_BASE_URL must be an HTTP(S) base URL without credentials, query, or fragment.');
   return {
     settings: {
       ...defaultStoreSettings,
-      ollamaBaseUrl: values.OLLAMA_BASE_URL || defaultStoreSettings.ollamaBaseUrl,
+      ollamaBaseUrl,
       model: values.OLLAMA_MODEL || defaultStoreSettings.model,
       timeoutMs: timeoutOverrideMs ?? defaultStoreSettings.timeoutMs,
     },

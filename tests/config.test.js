@@ -18,6 +18,14 @@ test('clean runtime configuration keeps production defaults', async (t) => {
   assert.deepEqual(await testStore(directory).getSettings(), defaultStoreSettings);
 });
 
+test('invalid configured Ollama endpoints fail without returning their sensitive URL', () => {
+  const envFile = path.join(projectRoot, 'nonexistent-config-fixture.env');
+  for (const value of ['http://name:fixture-secret@localhost:11434', 'file:///example', 'https://ollama.example/?token=fixture-secret']) {
+    assert.throws(() => loadRuntimeConfig({ env: { OLLAMA_BASE_URL: value }, envFile }), ({ message }) =>
+      message.includes('OLLAMA_BASE_URL') && !message.includes('fixture-secret'));
+  }
+});
+
 test('production shell wins over dotenv and persisted settings keep their precedence except explicit timeout', async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'forkcast-config-override-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));

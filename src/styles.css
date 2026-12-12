@@ -213,3 +213,4 @@ button.metric-card:hover { border-color: #405a49; }
   .homepage-pipeline { grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); }
   .homepage-pipeline li { flex-direction: column; align-items: flex-start; }
 }
+.measurement-warning { grid-column: 1 / -1; color: #f3ce8b; line-height: 1.45; }

@@ -1,3 +1,4 @@
+import { serviceBaseUrl } from './service-url.js';
 import { isDeepStrictEqual } from 'node:util';
 import { decisionMeasuresSchema, outputSchemas } from './agents/schemas.js';
 import { eligibleRecommendationIds, evaluateDecision, judgeComplianceIssues } from './decision-integrity.js';
@@ -39,11 +40,8 @@ export function validateDecisionInput(input) {
 export function validateSettings(input) {
   const errors = [];
   if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, errors: ['Request body must be a JSON object.'] };
-  if (input.ollamaBaseUrl !== undefined) {
-    try {
-      const url = new URL(input.ollamaBaseUrl);
-      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
-    } catch { errors.push('Ollama URL must be a valid HTTP(S) base URL without credentials, query, or fragment.'); }
+  if (input.ollamaBaseUrl !== undefined && !serviceBaseUrl(input.ollamaBaseUrl)) {
+    errors.push('Ollama URL must be a valid HTTP(S) base URL without credentials, query, or fragment.');
   }
   if (input.model !== undefined && !text(input.model, 120)) errors.push('Model name is required and must be 120 characters or fewer.');
   if (input.style !== undefined && !['concise', 'balanced', 'thorough'].includes(input.style)) errors.push('Style must be concise, balanced, or thorough.');
@@ -356,6 +354,15 @@ const changeVerbs = new Set(`accelerate accelerates cancel cancels churn churns 
   freeze freezes grow grows grew halt halts halve halves hold holds improve improves increase increases jump jumps lag lags leave leaves left
   lose loses miss misses outpace outpaces recover recovers reduce reduces rise rises rose shorten shortens shrink shrinks shrank sink sinks sank
   slip slips slow slows soar soars stall stalls stop stops strain strains surge surges taper tapers tighten tightens weaken weakens worsen worsens`.split(/\s+/));
+const eventVerbs = new Set(`accept accepts adopt adopts assess assesses attract attracts build builds buy buys commit commits complete completes confirm confirms
+  deliver delivers deploy deploys earn earns exhaust exhausts exit exits expand expands fund funds gain gains generate generates join joins
+  launch launches learn learns meet meets miss misses move moves need needs outgrow outgrows pay pays pivot pivots qualify qualifies
+  reach reaches receive receives remain remains renew renews replace replaces require requires retain retains secure secures sell sells
+  reassess reassesses settle settles sign signs spend spends start starts submit submits support supports test tests use uses validate validates win wins
+  work works cover covers enable enables enter enters struggle struggles take takes`.split(/\s+/));
+const concreteEvents = new Set([...changeVerbs, ...eventVerbs].flatMap((verb) => [verb,
+  ...(verb.endsWith('e') ? [`${verb}d`, `${verb.slice(0, -1)}ing`] : [`${verb}ed`, `${verb}ing`]),
+]));
 
 function describesScenarioChange(text) {
   if (genericScenarioSubject.test(text)) return false;
@@ -363,9 +370,17 @@ function describesScenarioChange(text) {
   return predicate.some((word) => changeVerbs.has(word)) || /\s(?:run|runs|ran) out\b/.test(text);
 }
 
-export function scenarioDetailIssues(scenario, strategies) {
+export function scenarioDetailDiagnostics(scenario, strategies, { historicalLanguage = false } = {}) {
   const labels = new Set([scenario.type, `${scenario.type} scenario`, ...strategies.flatMap(({ id, title }) => [id, title])].map(normalizedScenarioText));
   const issues = [];
+  const add = (code, path, message, strategyId) => issues.push({ code, path, message, strategyId });
+  const concrete = (text) => {
+    if (describesScenarioChange(text)) return true;
+    if (historicalLanguage || genericScenarioSubject.test(text)) return false;
+    const [, ...predicate] = text.split(' ');
+    if (/\b(?:some|various|several) (?:things|stuff|details)\b|\b(?:as planned|goes well|works out)\b/.test(text)) return false;
+    return predicate.some((word) => concreteEvents.has(word)) || /\bmakes? (?:it )?\w+(?: \w+){0,5} (?:harder|easier)\b|\bmakes? it (?:harder|easier) to\b/.test(text);
+  };
   const meaningfulOutcome = (text) => {
     const normalized = normalizedScenarioText(text);
     if (!normalized || labels.has(normalized) || /^(?:n a|none|tbd|todo|placeholder|unknown|(?:the )?(?:(?:optimistic|realistic|pessimistic) )?(?:scenario|outcome))$/.test(normalized)) return false;
@@ -374,24 +389,28 @@ export function scenarioDetailIssues(scenario, strategies) {
       const heading = normalizedScenarioText(text.slice(0, divider.index));
       if (labels.has(heading) || scenarioHeading.test(heading)) {
         const consequence = normalizedScenarioText(text.slice(divider.index + divider[0].length));
-        return !labels.has(consequence) && describesScenarioChange(consequence);
+        return !labels.has(consequence) && concrete(consequence);
       }
     }
     if (scenarioHeading.test(normalized)) return false;
-    return normalized.split(' ').length >= 4 || describesScenarioChange(normalized);
+    return concrete(normalized) || (historicalLanguage && normalized.split(' ').length >= 4);
   };
-  if (!meaningfulOutcome(scenario.outcome)) issues.push(scenarioOutcomeIssue);
+  if (!meaningfulOutcome(scenario.outcome)) add('outcome-detail', 'output.outcome', scenarioOutcomeIssue);
   scenario.strategyOutcomes.forEach((outcome, index) => {
     const path = `output.strategyOutcomes[${index}]`;
-    if (!meaningfulOutcome(outcome.outcome)) issues.push(`${path}.outcome must describe a strategy-specific event or consequence.`);
+    if (!meaningfulOutcome(outcome.outcome)) add('outcome-detail', `${path}.outcome`, `${path}.outcome must describe a strategy-specific event or consequence.`, outcome.strategyId);
     for (const field of ['assumptions', 'earlyWarnings']) {
       if (!(outcome[field]?.length) || outcome[field].some((item) => {
         const text = normalizedScenarioText(item);
         return labels.has(text) || (text !== 'unknown' && text.split(' ').length < 3) || /^(?:n a|none|assumptions?|early warnings?)$/.test(text);
-      })) issues.push(`${path}.${field} must include a concrete detail or state that it is unknown.`);
+      })) add('missing-detail', `${path}.${field}`, `${path}.${field} must include a concrete detail or state that it is unknown.`, outcome.strategyId);
     }
   });
   return issues;
+}
+
+export function scenarioDetailIssues(scenario, strategies, options) {
+  return scenarioDetailDiagnostics(scenario, strategies, options).map(({ message }) => message);
 }
 
 function normalizedScenarioText(text) {
@@ -470,12 +489,22 @@ function hasFalseTopScoreClaim(output, strategies, leaders, selectedId) {
 }
 
 /** Cross-stage checks applied before an agent response can be persisted or handed downstream. */
-export function workflowOutputIssues(stage, output, previous = {}, { allowLegacyChallengeCoverage = false, allowLegacyObjectiveMismatch = false } = {}) {
+export function workflowOutputIssues(stage, output, previous = {}, {
+  allowLegacyChallengeCoverage = false, allowLegacyObjectiveMismatch = false, allowHistoricalStrategyRows = false,
+} = {}) {
   const issues = [];
   const original = previous.strategist?.strategies ?? [];
   const originalIds = idList(original);
   const revised = previous.revision?.strategies ?? [];
   const revisedIds = idList(revised);
+
+  if (!allowHistoricalStrategyRows && ['strategist', 'revision'].includes(stage)) {
+    const metadataKey = (key) => key.toLowerCase().replace(/[_-]/g, '');
+    const reserved = new Set(Object.keys(outputSchemas[stage].properties).map(metadataKey));
+    output.strategies.forEach(({ id }, index) => {
+      if (reserved.has(metadataKey(id))) issues.push(`output.strategies[${index}].id is reserved for stage metadata. Supply an actual strategy.`);
+    });
+  }
 
   if (stage === 'strategist') {
     const ids = idList(output.strategies);
@@ -599,6 +628,7 @@ export function decisionIntegrityIssues(record, options = {}) {
   if (record.integrityVersion === undefined) return [];
   if (![2, 3, 4, 5, 6, 7].includes(record.integrityVersion)) return ['Unsupported decision integrity version.'];
   const issues = [];
+  const historicalLanguage = options.allowHistoricalScenarioLanguage && record.scenarioValidationVersion === undefined;
   const sequence = ['strategist', 'analyst', 'devilsAdvocate', 'revision', 'simulator', 'judge'];
   const outputs = {};
   for (const stage of sequence) {
@@ -616,7 +646,7 @@ export function decisionIntegrityIssues(record, options = {}) {
       issues.push('Judge recommendation must respect the hard constraint assessment.');
     }
     if (record.integrityVersion >= 5) {
-      for (const scenario of outputs.simulator?.scenarios ?? []) issues.push(...scenarioDetailIssues(scenario, outputs.revision?.strategies ?? []));
+      for (const scenario of outputs.simulator?.scenarios ?? []) issues.push(...scenarioDetailIssues(scenario, outputs.revision?.strategies ?? [], { historicalLanguage }));
       if (outputs.judge && outputs.analyst) issues.push(...judgeAlternativeScoreIssues(outputs.judge.alternatives, outputs.judge.recommendedStrategyId, outputs.analyst));
     }
     if (record.integrityVersion >= 6 && outputs.judge && outputs.analyst) {
@@ -629,7 +659,7 @@ export function decisionIntegrityIssues(record, options = {}) {
       }
       for (const [index, scenario] of scenarios.entries()) {
         issues.push(...scenarioConsistencyIssues(scenario, outputs.revision?.strategies ?? [],
-          scenarioComparisonInputs(scenarios.slice(0, index), expected), expected));
+          scenarioComparisonInputs(scenarios.slice(0, index), expected), expected, { historicalLanguage }));
       }
       if (outputs.judge?.agentDisagreements?.some(({ resolution }) => !completeDisagreement(resolution))) {
         issues.push('Judge disagreements must finish their evidence-based explanations.');

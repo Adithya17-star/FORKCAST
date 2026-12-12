@@ -17,7 +17,22 @@ export function createApp({ store, ollama, orchestrator, telemetry = null, check
   const localOllama = ollama;
   const localOrchestrator = orchestrator;
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '32kb', strict: true }));
+  app.use((_req, res, next) => {
+    res.set('X-Content-Type-Options', 'nosniff');
+    next();
+  });
+  app.use('/api', (req, res, next) => {
+    const host = req.get('host')?.toLowerCase();
+    const origin = req.get('origin');
+    if (!host || !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/.test(host) ||
+        (origin && origin.toLowerCase() !== `http://${host}`) || req.get('sec-fetch-site') === 'cross-site') {
+      return res.status(403).json({ error: 'Use the ForkCast interface on its loopback address.' });
+    }
+    res.set('Cross-Origin-Resource-Policy', 'same-origin');
+    res.set('Cache-Control', 'no-store');
+    next();
+  });
+  app.use(express.json({ limit: '32kb', strict: true, inflate: false }));
 
   app.get('/api/health', (_req, res) => res.json({ ok: true, service: 'forkcast-api' }));
   app.get('/api/settings', async (_req, res, next) => {
@@ -143,13 +158,16 @@ export function createApp({ store, ollama, orchestrator, telemetry = null, check
   if (fs.existsSync(dist)) {
     app.use(express.static(dist, { index: false, maxAge: '1h' }));
     const indexHtml = fs.readFileSync(path.join(dist, 'index.html'));
-    app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => res.type('html').send(indexHtml));
+    app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => res
+      .set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+      .type('html').send(indexHtml));
   }
 
   app.use((error, _req, res, _next) => {
     if (res.headersSent) return;
     if (error instanceof SyntaxError && 'body' in error) return res.status(400).json({ error: 'Request body must be valid JSON.' });
     if (error.type === 'entity.too.large') return res.status(413).json({ error: 'Request is too large.' });
+    if (error.status === 415) return res.status(415).json({ error: 'Use an uncompressed JSON request.' });
     console.error('[forkcast-api]', error);
     res.status(500).json({ error: 'Unexpected server error. Check the server log for details.' });
   });

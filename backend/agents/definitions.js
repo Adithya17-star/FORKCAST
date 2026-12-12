@@ -5,7 +5,7 @@ export const agents = {
   },
   analyst: {
     id: 'analyst', name: 'Analyst', role: 'OPTION ANALYSIS', color: 'cyan',
-    task: `Evaluate every proposed strategy exactly once using its supplied strategy ID. Identify strengths, opportunities, risks, assumptions, and unknowns, and assign a comparable integer fit score from 0 to 100. Treat unsupplied details as unknown, not facts. Return every required field with its exact type; never use null for a required value.`,
+    task: `Identify strengths, opportunities, risks, assumptions and unknowns. Assign comparable integer fit scores from 0 to 100. Treat missing evidence as unknown.`,
   },
   devilsAdvocate: {
     id: 'devilsAdvocate', name: "Devil's Advocate", role: 'STRESS TEST', color: 'violet',

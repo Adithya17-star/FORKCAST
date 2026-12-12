@@ -762,18 +762,22 @@ test('Simulator resumes accepted checkpoints across restart and never crosses mo
   }
 });
 
-test('Simulator repairs a single strategy warning with a scoped patch and preserves valid siblings', async (t) => {
+test('Simulator repairs multiple fields in one strategy row and preserves valid siblings', async (t) => {
   const store = await createStore(t);
   const metrics = await new InferenceTelemetryStore(store.directory).init();
   const values = structuredClone(outputs);
   values[3].strategies[1].activities = ['consulting contracts'];
   const value = values[4].scenarios[2];
   value.strategyOutcomes[0].earlyWarnings = ['Consulting contracts could stop paying for this pilot.'];
+  value.strategyOutcomes[0].outcome = 'The team does some things.';
   const replacement = 'Review milestones start to slip.';
+  const repairedOutcome = 'Client commitments slip.';
   const ollama = { chatJSON: async (_prompt, options) => {
     if (options.phase === 'simulator-pessimistic-semantic-repair') {
-      assert.deepEqual(options.schema.required.sort(), ['earlyWarnings', 'strategyId']);
-      return { strategyId: 'option-a', earlyWarnings: [replacement] };
+      assert.deepEqual(options.schema.required.sort(), ['earlyWarnings', 'outcome', 'strategyId']);
+      assert.match(_prompt, /affectedStrategyOutcome/);
+      assert.match(_prompt, /The team does some things/);
+      return { strategyId: 'option-a', earlyWarnings: [replacement], outcome: repairedOutcome };
     }
     return outputForStage(options, values);
   } };
@@ -785,9 +789,11 @@ test('Simulator repairs a single strategy warning with a scoped patch and preser
   assert.equal(saved.status, 'completed', saved.error);
   const expected = structuredClone(value);
   expected.strategyOutcomes[0].earlyWarnings = [replacement];
+  expected.strategyOutcomes[0].outcome = repairedOutcome;
   assert.deepEqual(saved.report.scenarioAnalysis.scenarios[2], expected);
   const simulator = metrics.forDecision(record.id)[0].stages.find(({ stage }) => stage === 'simulator');
   assert.equal(simulator.components.at(-1).repairType, 'scenario-fields');
+  assert.deepEqual(simulator.components.at(-1).validationIssues.initial, ['outcome-detail', 'foreign-activity']);
   assert.match(reportMarkdown(saved), /Risk · Feedback may arrive too late/);
 });
 
@@ -860,6 +866,7 @@ test('a bad Simulator field repair is rejected without another attempt and diagn
   assert.ok(run.endedAt && run.durationMs >= 0);
   const component = run.stages.at(-1).components.at(-1);
   assert.deepEqual([component.status, component.repairType, component.repairOutcome], ['failed', 'outcome-only', 'failed']);
+  assert.deepEqual(component.validationIssues, { initial: ['outcome-detail'], 'semantic-repair': ['measurement'] });
   assert.doesNotMatch(await fs.readFile(telemetry.file, 'utf8'), /PRIVATE-|130,000|Late receipts/);
 });
 
@@ -1432,7 +1439,8 @@ test('Revision revises strategies separately, repairs bad IDs, and generates met
   assert.ok(recommendation.prompt.length < 5000, `recommendation prompt should be bounded; received ${recommendation.prompt.length}`);
   assert.ok(evidence.prompt.length < 5000, `evidence prompt should be bounded; received ${evidence.prompt.length}`);
   assert.ok(resolution.numPredict <= stageOutputBudget('revision', 'balanced', 2));
-  assert.match(strategyInitial.prompt, /authoritativeStrategyId/);
+  assert.match(strategyInitial.prompt, /Use strategy ID "option-a"/);
+  assert.doesNotMatch(strategyInitial.prompt, /authoritativeStrategyId/);
   assert.match(strategyInitial.prompt, /analystEvaluation/);
   assert.match(strategyInitial.prompt, /devilAdvocateChallenges/);
   assert.doesNotMatch(strategyInitial.prompt, /"objectives"/i, 'model is never asked to regenerate objectives');
@@ -1442,6 +1450,27 @@ test('Revision revises strategies separately, repairs bad IDs, and generates met
   assert.doesNotMatch(recommendation.prompt, /challengeResolutions|knownFacts|responseToCriticism/);
   assert.match(resolution.prompt, /Resolve exactly these challenge IDs, once each/);
   assert.match(resolution.prompt, /revisedStrategies/);
+});
+
+test('Strategist metadata rows fail before partial assessments are persisted', async (t) => {
+  const store = await createStore(t);
+  const malformed = structuredClone(outputs[0]);
+  for (const id of ['recommendedStrategyId', 'confidence', 'knownFacts']) {
+    malformed.strategies.push({ ...malformed.strategies[0], id });
+  }
+  const phases = [];
+  const ollama = { chatJSON: async (_prompt, options) => {
+    phases.push(options.phase);
+    return malformed;
+  } };
+  const orchestrator = new DecisionOrchestrator({ store, ollama });
+  const record = await orchestrator.start({ title: 'Malformed strategy fixture', question: 'Which rollout should we use?' });
+  await waitFor(orchestrator.jobs.get(record.id));
+  const saved = await store.getDecision(record.id);
+  assert.equal(saved.status, 'failed');
+  assert.match(saved.stages.strategist.error, /reserved for stage metadata/);
+  assert.deepEqual(saved.assessment.strategies, []);
+  assert.deepEqual(phases, ['initial', 'semantic-repair']);
 });
 
 test('Revision rejects incomplete challenge resolution coverage before persistence and later stages', async (t) => {

@@ -62,6 +62,7 @@ export default function DecisionComparison({ record, matrix, adjusted }) {
     ['Evidence and assumptions', ({ assessment, evaluation }) => <EvidenceList items={[...(assessment?.estimates ?? []),
       ...visibleAgentItems(evaluation?.assumptions).map((text) => `Analyst assumption · ${text}`),
       ...visibleAgentItems(evaluation?.unknowns).map((text) => `Analyst unknown · ${text}`)]} />],
+    ['Integrity findings', ({ assessment }) => <EvidenceList items={assessment?.findings ?? []} empty="No findings recorded for this strategy." />],
   ];
 
   return <section aria-labelledby="comparison-title">
@@ -69,8 +70,8 @@ export default function DecisionComparison({ record, matrix, adjusted }) {
       <p>Compare recorded evidence and feasibility alongside preference rankings. A violated hard requirement stays violated at every preference rank.</p></div></div>
     <p className="intelligence-note">Original Judge recommendation · <strong>{recommended ? strategyName(record, recommended) : 'Unrecorded'}</strong>
       {view?.readiness ? ` · ${view.readiness}` : ' · Readiness unrecorded'}</p>
-    {Boolean(view?.baselineChecks.length || view?.unmeasured.length) && <details className="intelligence-details"><summary>Decision-wide requirements</summary>
-      <AssessmentList items={[...view.baselineChecks, ...view.unmeasured]} />
+    {Boolean(view?.baselineChecks.length || view?.unmeasured.length || view?.findings.some(({ decisionWide }) => decisionWide)) && <details className="intelligence-details"><summary>Decision-wide requirements and findings</summary>
+      <AssessmentList items={[...view.baselineChecks, ...view.unmeasured, ...view.findings.filter(({ decisionWide }) => decisionWide)]} />
     </details>}
     {!options.length ? <p className="intelligence-note">No strategy details were retained for this decision.</p> :
       <div className="intelligence-scroll" role="region" aria-label="Scrollable strategy comparison" tabIndex={0}>

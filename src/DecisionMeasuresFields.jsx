@@ -22,7 +22,7 @@ function MeasureInput({ name, update, ...attributes }) {
   return <label>{name}<input className="text-input" {...attributes} onChange={(event) => update(event.target.value)} /></label>;
 }
 
-export default function DecisionMeasuresFields({ measures, onChange }) {
+export default function DecisionMeasuresFields({ measures, onChange, currencyWarnings = [] }) {
   const metricList = useId();
   const groups = [
     { key: 'facts', title: 'Supplied facts', button: 'Add fact', initial: emptyMeasurement },
@@ -47,10 +47,12 @@ export default function DecisionMeasuresFields({ measures, onChange }) {
         <h4>{title}</h4>
         {rows.map((row, index) => {
           const set = (field) => (value) => setRows(rows.map((item, position) => position === index ? { ...item, [field]: value } : item));
+          const warning = currencyWarnings.find((item) => item.group === key && item.index === index);
+          const warningId = `${metricList}-${key}-${index}`;
           return <div key={row.id ?? index} className="measure-row">
             {key === 'requirements' && <MeasureInput name="Label" required maxLength={160} value={row.label} update={set('label')} />}
             <MeasureInput name="Metric" list={metricList} title="Use a suggested metric or a lowercase identifier such as cash_reserve." required maxLength={48} pattern="[a-z][a-z0-9_]*" placeholder="cash_reserve" value={row.metric} update={set('metric')} />
-            <MeasureInput name="Unit" required maxLength={24} placeholder="INR" value={row.unit} update={set('unit')} />
+            <MeasureInput name="Unit" required maxLength={24} placeholder="INR" value={row.unit} update={set('unit')} aria-describedby={warning ? warningId : undefined} />
             <MeasureInput name="Value" required type="number" min={-1e12} max={1e12} step="any" value={row.value} update={set('value')} />
             <MeasureInput name="Month" title="Enter the month number the value covers. Leave blank for an unscoped value." type="number" min={1} max={600} value={row.month ?? ''} update={set('month')} />
             {key === 'requirements' && <>
@@ -59,6 +61,9 @@ export default function DecisionMeasuresFields({ measures, onChange }) {
               <label>Evaluate against<select className="text-input" value={row.scope ?? 'strategy'} onChange={(event) => set('scope')(event.target.value)}><option value="strategy">Strategy estimate</option><option value="baseline">Supplied facts</option></select></label>
             </>}
             <button className="text-button" type="button" onClick={() => setRows(rows.filter((_, position) => position !== index))}>Remove {key === 'facts' ? 'fact' : 'requirement'}</button>
+            {warning && <p className="measurement-warning" id={warningId} role="status">
+              {warning.unit} differs from the supplied currency {warning.suggestedUnit}. Check the unit or continue if it is intentional.
+            </p>}
           </div>;
         })}
         <button className="button button-outline" type="button" disabled={rows.length >= 12} onClick={() => setRows([
