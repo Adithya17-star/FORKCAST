@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { get } from 'node:http';
+import { get, request } from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { createServer as createViteServer, loadConfigFromFile } from 'vite';
 import { createApp } from '../backend/server.js';
 import { InferenceTelemetryStore } from '../backend/inference-telemetry.js';
 
@@ -17,6 +19,7 @@ async function withApi(t) {
   });
   const store = await testStore(directory).init();
   await store.updateSettings({ internalSecret: 'must-not-leak' });
+  const retries = [];
   const orchestrator = {
     jobs: new Map(),
     start: async (input) => {
@@ -25,7 +28,10 @@ async function withApi(t) {
       await store.addDecision(record);
       return record;
     },
-    retryFailedStage: async (id) => ({ id, title: 'Hiring plan', status: 'running', currentStage: 'devilsAdvocate' }),
+    retryFailedStage: async (id) => {
+      retries.push(id);
+      return { id, title: 'Hiring plan', status: 'running', currentStage: 'devilsAdvocate' };
+    },
     attach: () => false,
     cancel: async () => false,
   };
@@ -37,8 +43,64 @@ async function withApi(t) {
   await new Promise((resolve) => server.once('listening', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const base = `http://127.0.0.1:${server.address().port}/api`;
-  return { base, store, telemetry };
+  return { base, store, telemetry, retries };
 }
+
+function retryStatus(origin, headers) {
+  return new Promise((resolve, reject) => {
+    const retry = request(`${origin}/api/decisions/test-decision/retry`, { method: 'POST', headers }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+    retry.on('error', reject);
+    retry.end();
+  });
+}
+
+test('same-origin Retry works directly against the production API and rejects forwarded-origin claims', async (t) => {
+  const { base, retries } = await withApi(t);
+  const origin = new URL(base).origin;
+  assert.equal(await retryStatus(origin, { Origin: origin, 'Sec-Fetch-Site': 'same-origin' }), 202);
+  assert.equal(await retryStatus(origin, {
+    Origin: 'http://unrelated.example',
+    'X-Forwarded-Host': 'unrelated.example',
+    'X-Forwarded-Proto': 'http',
+    Forwarded: 'host=unrelated.example;proto=http',
+  }), 403);
+  assert.deepEqual(retries, ['test-decision']);
+});
+
+test('the real Vite development proxy preserves the same-origin Retry boundary', async (t) => {
+  const { base, retries } = await withApi(t);
+  const target = new URL(base).origin;
+  const configPath = fileURLToPath(new URL('../vite.config.js', import.meta.url));
+  const { config } = await loadConfigFromFile({ command: 'serve', mode: 'development' }, configPath, undefined, 'silent', undefined, 'runner');
+  const apiProxy = config.server.proxy['/api'];
+  const vite = await createViteServer({
+    ...config, configFile: false, logLevel: 'silent',
+    server: {
+      ...config.server, port: 0, hmr: false, watch: null,
+      proxy: { ...config.server.proxy, '/api': typeof apiProxy === 'string' ? target : { ...apiProxy, target } },
+    },
+  });
+  t.after(() => vite.close());
+  await vite.listen();
+  const origin = `http://127.0.0.1:${vite.httpServer.address().port}`;
+  assert.notEqual(origin, target);
+
+  assert.equal(await retryStatus(origin, { Origin: origin, 'Sec-Fetch-Site': 'same-origin' }), 202);
+  assert.equal(await retryStatus(origin, { Origin: target }), 403);
+  assert.equal(await retryStatus(origin, {
+    Origin: 'http://unrelated.example',
+    'X-Forwarded-Host': 'unrelated.example',
+    'X-Forwarded-Proto': 'http',
+  }), 403);
+  assert.equal(await retryStatus(origin, {
+    Host: 'unrelated.example', Origin: 'http://unrelated.example',
+  }), 403);
+  assert.equal(await retryStatus(origin, { Origin: origin, 'Sec-Fetch-Site': 'cross-site' }), 403);
+  assert.deepEqual(retries, ['test-decision']);
+});
 
 test('the loopback API rejects unexpected hosts, cross-origin requests, and malformed bodies', async (t) => {
   const { base } = await withApi(t);

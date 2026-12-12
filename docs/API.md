@@ -1,6 +1,6 @@
 # FORKCAST REST API
 
-The API is available under `/api`. During development, Vite proxies requests to Express on port `3001`. The production server serves both the client and API. Requests use loopback host headers and, when supplied, matching browser origins. Request and response bodies are JSON unless a live event stream is specified. Request bodies are limited to 32 KB and use uncompressed JSON.
+The API is available under `/api`. During development, Vite proxies requests to Express on port `3001` and preserves the browser-facing Host header. The production server serves both the client and API. Requests use loopback host headers and, when supplied, matching browser origins. Request and response bodies are JSON unless a live event stream is specified. Request bodies are limited to 32 KB and use uncompressed JSON.
 
 ## Health and configuration
 
