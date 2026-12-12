@@ -110,6 +110,7 @@ export function createApp({ store, ollama, orchestrator, telemetry = null, check
       const decisions = rows.filter((r) => !statusFilter || r.status === statusFilter).slice(0, 100).map((r) => ({
         id: r.id, title: r.title, question: r.question, createdAt: r.createdAt, updatedAt: r.updatedAt,
         completedAt: r.completedAt ?? null, status: r.status, currentStage: r.currentStage,
+        ...(r.assessment?.scenarioGaps?.length ? { partialEvidence: true } : {}),
         executiveSummary: r.report?.executiveSummary ?? null, error: r.error ?? null,
       }));
       res.json({ decisions });

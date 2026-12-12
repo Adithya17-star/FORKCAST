@@ -2,21 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { measurementCurrencyWarnings } from '../backend/measurement-guidance.js';
 import { evaluateDecision } from '../backend/decision-integrity.js';
-import { scenarioFieldPatch } from '../backend/scenario-consistency.js';
+import { scenarioStrategyRepairs } from '../backend/scenario-consistency.js';
 import { simulatorScenarioSchemaForType } from '../backend/agents/schemas.js';
 import { workflowOutputIssues } from '../backend/validation.js';
 import { SearxngResearch, publicResearchLookup } from '../backend/research.js';
 import { assessmentMarkdown, assessmentViewData } from '../src/decision-assessment.js';
 import { researchLinks, researchMarkdown, safeReportMarkdown } from '../src/research-report.js';
 
-test('Simulator field repairs require one validated strategy for all affected paths', () => {
+test('Simulator repairs map one or more affected rows to validated strategy IDs', () => {
   const schema = simulatorScenarioSchemaForType(['pilot', 'launch'], 'optimistic', { requireDetails: true });
   const output = { strategyOutcomes: [{ strategyId: 'pilot' }, { strategyId: 'launch' }] };
   const issue = (index, strategyId, field) => ({ code: 'outcome-detail', path: `output.strategyOutcomes[${index}].${field}`, strategyId });
-  assert.deepEqual(scenarioFieldPatch(output, schema, [issue(0, 'pilot', 'outcome'), issue(0, 'pilot', 'assumptions')])?.fields, ['outcome', 'assumptions']);
-  assert.equal(scenarioFieldPatch(output, schema, [issue(0, 'pilot', 'outcome'), issue(1, 'launch', 'outcome')]), null);
-  assert.equal(scenarioFieldPatch(output, schema, [issue(0, 'launch', 'outcome')]), null);
-  assert.equal(scenarioFieldPatch(output, schema, [issue(0, 'pilot', 'cashFlows')]), null);
+  assert.deepEqual(scenarioStrategyRepairs(output, schema, [issue(0, 'pilot', 'outcome'), issue(0, 'pilot', 'assumptions')])[0].fields, ['outcome', 'assumptions']);
+  assert.deepEqual(scenarioStrategyRepairs(output, schema, [issue(0, 'pilot', 'outcome'), issue(1, 'launch', 'outcome')])
+    .map(({ strategyId }) => strategyId), ['pilot', 'launch']);
+  assert.equal(scenarioStrategyRepairs(output, schema, [issue(0, 'launch', 'outcome')]), null);
+  assert.equal(scenarioStrategyRepairs(output, schema, [issue(0, 'pilot', 'cashFlows')]), null);
 });
 
 test('strategy metadata IDs fail live validation while archived output remains readable', () => {

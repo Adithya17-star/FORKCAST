@@ -13,10 +13,12 @@ const failures = new Set([
 ]);
 const stops = new Set(['stop', 'length', 'tool_calls', 'load', 'unload']);
 const repairTypes = new Set(['outcome-only', 'scenario-fields', 'strategy-rows', 'full-response']);
-const repairOutcomes = new Set(['succeeded', 'failed', 'fallback-used', 'cancelled', 'interrupted']);
+const repairOutcomes = new Set(['succeeded', 'failed', 'fallback-used', 'partial', 'cancelled', 'interrupted']);
 const scenarioIssueCodes = new Set(['structure', 'outcome-detail', 'missing-detail', 'foreign-activity', 'shared-activity',
   'repeated-outcome', 'unchanged-driver', 'unsupported-ranking', 'measurement']);
 const safeScenarioCodes = (codes) => [...new Set(Array.isArray(codes) ? codes.filter((code) => scenarioIssueCodes.has(code)) : [])];
+const scenarioField = /^output\.(?:strategyOutcomes\[[0-5]\]\.)?(?:outcome|assumptions|consequences|earlyWarnings|risks|projections|cashFlows|sharedActivities|unchangedProjections)$/;
+const safeFields = (paths) => [...new Set(paths.filter((path) => typeof path === 'string' && scenarioField.test(path)))].slice(0, 16);
 const checkpointStatuses = new Set(['hit', 'miss', 'invalidated', 'unavailable']);
 const positive = (value) => Number.isFinite(value) && value >= 0 ? value : null;
 const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -59,6 +61,10 @@ function cleanRun(row) {
         ...(component.validationIssues ? { validationIssues: {
           initial: safeScenarioCodes(component.validationIssues.initial),
           'semantic-repair': safeScenarioCodes(component.validationIssues['semantic-repair']),
+        } } : {}),
+        ...(component.validationFields ? { validationFields: {
+          initial: safeFields(component.validationFields.initial),
+          'semantic-repair': safeFields(component.validationFields['semantic-repair']),
         } } : {}),
         ...(component.checkpointStatus ? { checkpointStatus: oneOf(checkpointStatuses, component.checkpointStatus) } : {}),
         ...(component.repairType === 'strategy-rows' && component.strategyRecovery ? {
@@ -190,7 +196,9 @@ class RunTelemetry {
   validation(phase, diagnostics) {
     if (this.component?.status !== 'running' || !['initial', 'semantic-repair'].includes(phase)) return;
     this.component.validationIssues ??= { initial: [], 'semantic-repair': [] };
-    this.component.validationIssues[phase] = safeScenarioCodes(diagnostics.map(({ code }) => code));
+    this.component.validationIssues[phase] = safeScenarioCodes([...this.component.validationIssues[phase], ...diagnostics.map(({ code }) => code)]);
+    this.component.validationFields ??= { initial: [], 'semantic-repair': [] };
+    this.component.validationFields[phase] = safeFields([...this.component.validationFields[phase], ...diagnostics.map(({ path }) => path)]);
     this.changed();
   }
 

@@ -176,7 +176,12 @@ export function evaluateDecision(input, outputs = {}) {
     if (status === 'unverified') add('devilsAdvocate', 'unverified_arithmetic', `${challenge.challengeId}: the arithmetic claim could not be verified.`, [challenge.strategyId]);
     return { ...calculation, challengeId: challenge.challengeId, strategyId: challenge.strategyId };
   })) : [];
+  const scenarioGaps = [];
   if (refined) for (const scenario of outputs.simulator?.scenarios ?? []) {
+    if (scenario.evidenceStatus === 'unavailable') scenarioGaps.push({ type: scenario.type });
+    for (const row of scenario.strategyOutcomes ?? []) {
+      if (row.evidenceStatus === 'unavailable') scenarioGaps.push({ type: scenario.type, strategyId: row.strategyId });
+    }
     if (narrativeMeasurements([scenario.outcome, ...(scenario.assumptions ?? []), ...(scenario.consequences ?? []), ...(scenario.earlyWarnings ?? [])], cashFlowIntegrity).length) {
       add('simulator', 'unlinked_scenario_measurement', `${scenario.type}: an overview measurement has no strategy ID. Use the strategy-specific estimates for comparison.`);
     }
@@ -197,6 +202,13 @@ export function evaluateDecision(input, outputs = {}) {
     const scenarios = (outputs.simulator?.scenarios ?? []).flatMap((scenario) => {
       const outcome = scenario.strategyOutcomes?.find((item) => item.strategyId === strategyId);
       if (!outcome) return [];
+      // Never substitute the Revision estimate or a cash baseline for a missing scenario.
+      if (outcome.evidenceStatus === 'unavailable') return [{
+        type: scenario.type, evidenceStatus: 'unavailable', estimates: [], reconciliations: [],
+        checks: strategyRequirements.map(({ id }) => ({
+          requirementId: id, status: 'unknown', value: null, reason: 'Strategy scenario evidence is unavailable.',
+        })),
+      }];
       const narrative = [outcome.outcome, ...outcome.consequences, ...(refined ? [...outcome.assumptions, ...outcome.earlyWarnings] : []),
         ...(cashFlowIntegrity ? outcome.risks ?? [] : [])];
       const { entries: scenarioEstimates, findings: scenarioFindings } = refined
@@ -258,6 +270,7 @@ export function evaluateDecision(input, outputs = {}) {
     const realisticHard = realistic?.checks.filter((check) => requirements.find((item) => item.id === check.requirementId).kind === 'hard') ?? [];
     return [
       ...(strategy.compliance === 'violated' ? ['Revise the plan to meet every violated hard constraint.'] : []),
+      ...(scenarioGaps.length ? ['Verify missing scenario evidence before committing to any strategy.'] : []),
       ...(strategy.compliance === 'unknown' ? ['Verify the hard constraints with missing or unmeasured evidence.'] : []),
       ...(realisticHard.some((item) => item.status === 'violated') ? ['Address hard constraint violations in the realistic scenario.'] : []),
       ...(realisticHard.some((item) => item.status === 'unknown') ? ['Verify hard constraints with missing values in the realistic scenario.'] : []),
@@ -272,9 +285,30 @@ export function evaluateDecision(input, outputs = {}) {
   const selectionBlockers = selected ? blockers(selected) : [];
   return {
     ...measures, fixedCash: fixedCashBaseline(measures), baselineChecks, strategies, findings, challenges,
+    ...(scenarioGaps.length ? { scenarioGaps } : {}),
     ...(refined ? { version: cashFlowIntegrity ? 7 : 5, calculations } : {}),
     criticalUnknowns: outputs.analyst?.keyUnknowns ?? [], noFullyCompliant,
     recommendation: selected ? { strategyId: selected.strategyId, status: selectionBlockers.length ? 'conditional' : 'ready', blockers: selectionBlockers } : null,
+  };
+}
+
+// Decision-wide comparison is incomplete even when the gap belongs to an alternative.
+export function partialJudgeSummary(assessment, strategyId, rankings) {
+  if (!assessment?.scenarioGaps?.length) return null;
+  const selected = rankings.find((item) => item.strategyId === strategyId);
+  if (!selected) return null;
+  const total = assessment.strategies.length * 3;
+  const missing = assessment.scenarioGaps.filter((gap) => gap.strategyId).length;
+  const coverage = missing ? `Validated strategy outcomes cover ${total - missing} of ${total} scenario comparisons.`
+    : 'All strategy rows passed validation, but at least one scenario overview is unavailable.';
+  return {
+    executiveSummary: `${coverage} The Judge selected a provisional strategy for further review.`,
+    recommendation: 'Consider this strategy only after verifying the missing scenario evidence and addressing the recorded constraints.',
+    confidence: { level: 'unavailable', rationale: 'ForkCast withheld the evidence rating because the scenario comparison is incomplete.' },
+    reasons: [
+      `The Analyst ranked this strategy ${selected.rank} of ${rankings.length} with a score of ${selected.score}/100. The score alone cannot establish feasibility.`,
+      'Review the available tradeoffs, risks and requirement checks alongside the missing scenarios.',
+    ],
   };
 }
 
@@ -305,6 +339,24 @@ function refinedJudgeIssues(output, assessment, strategyId) {
     ...(assessment.version >= 7 ? [output.analystScoreReview?.overrideReason] : [])];
   const groups = [{ strategyId, texts: decisionText }, ...(output.alternatives ?? []).map((item) => ({ strategyId: item.strategyId, texts: [item.whyNot] }))];
   const issues = [];
+  if (assessment.scenarioGaps?.length) {
+    const unavailable = new Set(assessment.scenarioGaps.map(({ type }) => type));
+    const prose = [...decisionText, ...groups.slice(1).flatMap(({ texts }) => texts),
+      ...(output.assumptions ?? []), ...(output.uncertainties ?? []),
+      ...(output.agentDisagreements ?? []).map(({ resolution }) => resolution),
+      ...(output.actionPlan ?? []).map(({ action }) => action)];
+    if (sentences(prose).some((phrase) => {
+      if (/\b(?:all (?:three )?scenarios|every scenario|across (?:all )?scenarios)\b/i.test(phrase)) return true;
+      const references = phrase.toLowerCase().matchAll(/\b(optimistic|realistic|pessimistic)\s+(?:scenario|case|projection|forecast|outcome|estimate|result|simulation)s?\b/g);
+      return [...references].some(([, type]) => unavailable.has(type)) &&
+        !/\b(?:missing|unavailable|unverified|unknown)\b/i.test(phrase);
+    })) {
+      issues.push('The scenario comparison is incomplete. Omit claims about affected scenarios and rely on validated upstream evidence.');
+    }
+    if (sentences(prose).some((text) => /^(?:proceed|commit|implement|adopt|launch)\b.{0,36}\b(?:immediately|unconditionally|without (?:further )?(?:review|verification))\b/i.test(text.trim()))) {
+      issues.push('The comparison is incomplete. Require verification before committing to the selected strategy.');
+    }
+  }
   const caveat = /\b(?:if|unless|cannot|does not|neither|not fully|no fully|would need|only when|subject to|until|fails? to|unverified|unconfirmed|has yet to|needs? verification)\b/i;
   const modeled = /\b(?:scenario|simulation|projection|project(?:s|ed|ing)|estimat(?:e|es|ed|ing)|assuming|would|could|may|hypothetical)\b/i;
   const funding = /\b(?:meets?|satisfies?|respects?|complies with)\s+(?:all|every|each|the)\s+(?:hard\s+)?(?:constraints?|requirements?)\b|\bfully compliant\b/i;

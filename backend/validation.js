@@ -1,7 +1,7 @@
 import { serviceBaseUrl } from './service-url.js';
 import { isDeepStrictEqual } from 'node:util';
-import { decisionMeasuresSchema, outputSchemas } from './agents/schemas.js';
-import { eligibleRecommendationIds, evaluateDecision, judgeComplianceIssues } from './decision-integrity.js';
+import { decisionMeasuresSchema, outputSchemas, withheldConfidenceSchema } from './agents/schemas.js';
+import { eligibleRecommendationIds, evaluateDecision, judgeComplianceIssues, partialJudgeSummary } from './decision-integrity.js';
 import { judgeActionIssues, judgeRequirementNarrativeIssues, judgeRequirementTargets } from './judge-requirements.js';
 import { completeDisagreement, scenarioComparisonInputs, scenarioConsistencyIssues } from './scenario-consistency.js';
 import { measureKey } from './decision-measures.js';
@@ -56,6 +56,10 @@ export const isList = list;
 export const isNumberIn = numberIn;
 
 function schemaIssues(schema, value, field = 'output') {
+  if (schema.anyOf) {
+    const [complete, unavailable] = schema.anyOf;
+    return schemaIssues(value?.evidenceStatus === 'unavailable' ? unavailable : complete, value, field);
+  }
   const issues = [];
   const fail = (message) => issues.push(`${field} ${message}`);
   if (schema.type === 'object') {
@@ -138,6 +142,9 @@ export function agentOutputIssues(stage, value, {
   if (allowLegacyConfidencePercent && ['judge', 'report'].includes(stage)) {
     schema = structuredClone(schema);
     schema.properties.confidence.properties.score.maximum = 100;
+  }
+  if (['judge', 'report'].includes(stage) && value?.confidence?.level === 'unavailable') {
+    schema = { ...schema, properties: { ...schema.properties, confidence: withheldConfidenceSchema } };
   }
   const issues = schemaOutputIssues(schema, value, { allowPlaceholders });
   if (issues.length) return issues.slice(0, 30);
@@ -359,7 +366,11 @@ const eventVerbs = new Set(`accept accepts adopt adopts assess assesses attract 
   launch launches learn learns meet meets miss misses move moves need needs outgrow outgrows pay pays pivot pivots qualify qualifies
   reach reaches receive receives remain remains renew renews replace replaces require requires retain retains secure secures sell sells
   reassess reassesses settle settles sign signs spend spends start starts submit submits support supports test tests use uses validate validates win wins
-  work works cover covers enable enables enter enters struggle struggles take takes`.split(/\s+/));
+  work works cover covers enable enables enter enters struggle struggles take takes
+  rebound rebounds convert converts stabilize stabilizes stabilise stabilises
+  default defaults return returns arrive arrives clear clears resume resumes
+  postpone postpones abandon abandons reject rejects approve approves
+  end ends widen widens narrow narrows`.split(/\s+/));
 const concreteEvents = new Set([...changeVerbs, ...eventVerbs].flatMap((verb) => [verb,
   ...(verb.endsWith('e') ? [`${verb}d`, `${verb.slice(0, -1)}ing`] : [`${verb}ed`, `${verb}ing`]),
 ]));
@@ -370,16 +381,20 @@ function describesScenarioChange(text) {
   return predicate.some((word) => changeVerbs.has(word)) || /\s(?:run|runs|ran) out\b/.test(text);
 }
 
-export function scenarioDetailDiagnostics(scenario, strategies, { historicalLanguage = false } = {}) {
+export function scenarioDetailDiagnostics(scenario, strategies, { historicalLanguage = false, legacyWording = false } = {}) {
   const labels = new Set([scenario.type, `${scenario.type} scenario`, ...strategies.flatMap(({ id, title }) => [id, title])].map(normalizedScenarioText));
   const issues = [];
   const add = (code, path, message, strategyId) => issues.push({ code, path, message, strategyId });
   const concrete = (text) => {
+    if (!legacyWording && !historicalLanguage &&
+        /^(?:some )?(?:things|stuff|something|everything|anything) (?:improve|change|happen|work|go|worsen)\w*\b/.test(text)) return false;
     if (describesScenarioChange(text)) return true;
     if (historicalLanguage || genericScenarioSubject.test(text)) return false;
     const [, ...predicate] = text.split(' ');
-    if (/\b(?:some|various|several) (?:things|stuff|details)\b|\b(?:as planned|goes well|works out)\b/.test(text)) return false;
-    return predicate.some((word) => concreteEvents.has(word)) || /\bmakes? (?:it )?\w+(?: \w+){0,5} (?:harder|easier)\b|\bmakes? it (?:harder|easier) to\b/.test(text);
+    if (/\b(?:some|various|several) (?:things|stuff|details)\b|\b(?:goes well|works out)\b/.test(text)) return false;
+    return predicate.some((word) => concreteEvents.has(word)) ||
+      /\b(?:is|are|was|were|becomes?|turns?) (?:profitable|unprofitable|overdue|insolvent|understaffed|cash positive|cash negative|fully booked|sold out)\b/.test(text) ||
+      /\bmakes? (?:it )?\w+(?: \w+){0,5} (?:harder|easier)\b|\bmakes? it (?:harder|easier) to\b/.test(text);
   };
   const meaningfulOutcome = (text) => {
     const normalized = normalizedScenarioText(text);
@@ -395,10 +410,11 @@ export function scenarioDetailDiagnostics(scenario, strategies, { historicalLang
     if (scenarioHeading.test(normalized)) return false;
     return concrete(normalized) || (historicalLanguage && normalized.split(' ').length >= 4);
   };
-  if (!meaningfulOutcome(scenario.outcome)) add('outcome-detail', 'output.outcome', scenarioOutcomeIssue);
+  if (scenario.evidenceStatus !== 'unavailable' && !meaningfulOutcome(scenario.outcome ?? '')) add('outcome-detail', 'output.outcome', scenarioOutcomeIssue);
   scenario.strategyOutcomes.forEach((outcome, index) => {
+    if (outcome.evidenceStatus === 'unavailable') return;
     const path = `output.strategyOutcomes[${index}]`;
-    if (!meaningfulOutcome(outcome.outcome)) add('outcome-detail', `${path}.outcome`, `${path}.outcome must describe a strategy-specific event or consequence.`, outcome.strategyId);
+    if (!meaningfulOutcome(outcome.outcome ?? '')) add('outcome-detail', `${path}.outcome`, `${path}.outcome must describe a strategy-specific event or consequence.`, outcome.strategyId);
     for (const field of ['assumptions', 'earlyWarnings']) {
       if (!(outcome[field]?.length) || outcome[field].some((item) => {
         const text = normalizedScenarioText(item);
@@ -646,13 +662,18 @@ export function decisionIntegrityIssues(record, options = {}) {
       issues.push('Judge recommendation must respect the hard constraint assessment.');
     }
     if (record.integrityVersion >= 5) {
-      for (const scenario of outputs.simulator?.scenarios ?? []) issues.push(...scenarioDetailIssues(scenario, outputs.revision?.strategies ?? [], { historicalLanguage }));
+      const legacyWording = (record.scenarioValidationVersion ?? 0) < 3;
+      for (const scenario of outputs.simulator?.scenarios ?? []) issues.push(...scenarioDetailIssues(scenario, outputs.revision?.strategies ?? [], { historicalLanguage, legacyWording }));
       if (outputs.judge && outputs.analyst) issues.push(...judgeAlternativeScoreIssues(outputs.judge.alternatives, outputs.judge.recommendedStrategyId, outputs.analyst));
     }
     if (record.integrityVersion >= 6 && outputs.judge && outputs.analyst) {
       issues.push(...authoritativeJudgeIssues(outputs.judge, expected, outputs.analyst));
     }
     if (record.integrityVersion >= 7) {
+      if (expected.scenarioGaps) {
+        if (record.scenarioValidationVersion !== 3) issues.push('Unavailable scenarios require the partial-evidence contract.');
+        issues.push(...agentOutputIssues('simulator', outputs.simulator));
+      }
       const scenarios = outputs.simulator?.scenarios ?? [];
       if (scenarios.some(({ type }, index) => type !== ['optimistic', 'realistic', 'pessimistic'][index])) {
         issues.push('Simulator scenarios must use optimistic, realistic, pessimistic order.');
@@ -712,7 +733,11 @@ export function decisionIntegrityIssues(record, options = {}) {
 export function authoritativeJudgeIssues(output, assessment, analyst) {
   const targets = judgeRequirementTargets(assessment, output.recommendedStrategyId);
   const leaders = scoreLeaderIds(analyst);
+  const partial = partialJudgeSummary(assessment, output.recommendedStrategyId, rankAnalystEvaluations(analyst.evaluations));
   return [
+    ...(partial ? Object.entries(partial).filter(([key, value]) => !isDeepStrictEqual(output[key], value))
+      .map(([key]) => `Judge ${key} must reflect unavailable scenario evidence and withhold a rating.`)
+      : output.confidence?.level === 'unavailable' ? ['Judge must supply a rating when scenario evidence is complete.'] : []),
     ...(leaders.includes(output.recommendedStrategyId) && output.analystScoreReview?.overrideReason?.trim()
       ? ['Judge must leave the override reason empty for any Analyst top scorer.'] : []),
     ...(!isDeepStrictEqual(output.requirementTargets, targets)

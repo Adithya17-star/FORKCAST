@@ -79,11 +79,23 @@ const strategyOutcome = object({
     assumptionIndex: { type: 'integer', minimum: 0, maximum: 11 }, explanation: string(360, 20),
   }, ['month']), 0, 8),
 }, ['projections', 'cashFlows', 'risks', 'sharedActivities', 'unchangedProjections']);
-const scenario = object({
+const providerScenario = object({
   type: { type: 'string', enum: ['optimistic', 'realistic', 'pessimistic'] }, outcome: string(1800),
   assumptions: stringList(), consequences: stringList(), earlyWarnings: stringList(),
   strategyOutcomes: array(strategyOutcome, 0, 6),
 });
+// Only the application can mark evidence unavailable. The provider must still
+// return the complete shape, and unavailable rows cannot carry any claims.
+const unavailable = { type: 'string', enum: ['unavailable'] };
+export function assembledScenarioSchema(providerSchema) {
+  const complete = structuredClone(providerSchema);
+  const { type, strategyOutcomes } = complete.properties;
+  const row = strategyOutcomes.items;
+  strategyOutcomes.items = { anyOf: [row, object({ strategyId: row.properties.strategyId, evidenceStatus: unavailable })] };
+  return { anyOf: [complete, object({ type, evidenceStatus: unavailable, strategyOutcomes })] };
+}
+
+export const withheldConfidenceSchema = object({ level: unavailable, rationale: string() });
 const excludedStrategy = object({ strategyId, reason: string(1600) });
 const comparativeScore = object({ strategyId, score: numberScore, rank: { type: 'number', minimum: 1, maximum: 6 } });
 const scoreReview = object({
@@ -119,7 +131,7 @@ const strategyTracking = object({
 });
 
 const simulatorSchema = object({
-  scenarios: array(scenario, 3, 3),
+  scenarios: array(assembledScenarioSchema(providerScenario), 3, 3),
   strongestOption: strategyId, fragilityFactors: stringList(),
   viableStrategyIds: stringList(6), excludedStrategies: array(excludedStrategy, 0, 6),
 });
@@ -307,7 +319,7 @@ export function simulatorClassificationSchemaForStrategyIds(strategyIds) {
 export function simulatorScenarioSchemaForType(viableStrategyIds, scenarioType, { requireDetails = false } = {}) {
   validateDynamicIds(viableStrategyIds, 'Simulator scenario schema');
   if (!['optimistic', 'realistic', 'pessimistic'].includes(scenarioType)) throw new TypeError('Simulator scenario type is invalid.');
-  const scenario = structuredClone(outputSchemas.simulator.properties.scenarios.items);
+  const scenario = structuredClone(providerScenario);
   scenario.properties.type.enum = [scenarioType];
   scenario.properties.strategyOutcomes.minItems = viableStrategyIds.length;
   scenario.properties.strategyOutcomes.maxItems = viableStrategyIds.length;
@@ -321,7 +333,7 @@ export function simulatorScenarioSchemaForType(viableStrategyIds, scenarioType, 
 }
 
 export function simulatorOutcomeRepairSchema() {
-  return object({ outcome: structuredClone(scenario.properties.outcome) });
+  return object({ outcome: structuredClone(providerScenario.properties.outcome) });
 }
 
 /** Judge selection and its required Analyst override explanation, when needed. */

@@ -18,7 +18,7 @@ The prior form text incorrectly claimed that no web research occurs. Markdown in
 
 The final production assets were 356.05 kB JavaScript (108.53 kB gzip) and 54.30 kB CSS (13.03 kB gzip). The overridden run used Ollama timeout, URL and model, SearXNG URL, data directory and port overrides. The process values were restored. All 16 original workspace data and external benchmark files matched their captured SHA-256 hashes. The package dry-run listed 75 entries and excluded private data, environment files, and logs.
 
-The next safe action after review and approval is to restart the updated ForkCast app, open V7 decision `bc31e9b2-6370-414c-862d-5df3bffc9533`, and choose **Retry failed stage** in the Agent workspace.
+For current verification, use the isolated Simulator command at the end of this record.
 
 ## Adaptive Simulator recovery
 
@@ -33,3 +33,63 @@ In the sanitized optimistic scenario tests, clean generation used one 4,958-char
 On temporary copies of the three original V7 data files, an injected second-row failure left one accepted patch. Mock retry after reopening hit that patch and the compatible mock classification checkpoint, then completed Simulator and Judge in 12 total mock requests. The four upstream stage records matched exactly and all three decision records remained readable. The optimistic scenario used one 7,685-character initial prompt and two focused prompts of 3,092 and 2,922 characters on that retry. The mock model digest differed from the original, so the first run invalidated the original classification entry. The original decision, telemetry and checkpoint files were untouched. Live recovery quality and latency remain unverified.
 
 Verification passed with 219 tests, a production build and `git diff --check`. The SHA-256 hashes of all three original data files matched their pre-change values.
+
+## Inference reliability correction after Run 5
+
+The baseline was `forkcast-v2` at `ed443ac`. Decision `bc31e9b2-6370-414c-862d-5df3bffc9533` failed in Run 5, `6002d267-894a-4a88-8a91-f1fd772d3c65`. Both original responses are unavailable. The local store retains the terminal error and the telemetry retains categories, counts and timing.
+
+### Confirmed behavior and remaining hypotheses
+
+| Step | Duration | Prompt / generated tokens | Result |
+| --- | ---: | ---: | --- |
+| Classification | 32.20 ms | 0 requests | Compatible checkpoint hit |
+| Optimistic generation | 176.47 s | 1,701 / 1,018 | Provider stopped normally. Validation found outcome detail and foreign activity issues. |
+| Full-response repair | 111.78 s | 1,947 / 734 | Provider stopped normally. The outcome in row index 2 still failed. |
+
+The run took 288.39 seconds. At the baseline, `backend/orchestrator.js:1598–1604` chose a single overview patch, a single-row patch, a multi-row plan or full regeneration. `backend/scenario-consistency.js:158–191` required every issue to map to a supported row field for either row path. A bad overview alongside a row error had no common route. A foreign activity in a projection or cash-flow basis also fell through. A single row with an inadequate outcome and an unrelated risk was already patchable. Mixed categories alone do not identify which path was blocked. The initial paths and the live process revision were not recorded. The terminal array index cannot identify a strategy or establish whether its prose was meaningful.
+
+At `backend/validation.js` the outcome check relied on a finite English event vocabulary. Offline probes reproduced false rejections for short changes such as “Orders rebound.” and “Pilots convert.” The old example “Pilot delays push back renewals.” passes because the noun “delays” matches a change verb. A token match alone cannot establish the intended meaning. The schema constrained type and length, while additional checks enforced change, attribution and comparison evidence. These are heuristic checks. The old prompt combined overview, row narratives, activities, optional estimates, cash movements and prior-scenario reconciliation. That many simultaneous obligations may burden a small model, but the retained evidence cannot establish causality.
+
+`backend/ollama.js:318–327` requests `think: false` and a bounded `num_predict`. The two reported token sums were 2,719 and 2,681 against a reported 4,096-token context. Neither stop reason was `length`. No timeout, format retry or output-limit stop was recorded. The client inherits the provider context length. The counts cannot establish the original pre-truncation length, actual retained instructions or hidden thinking. The Judge was still waiting. Its selection, alternatives, risk, schedule, action and disagreement checks can independently exhaust a correction, and its prompts can also grow with evidence. Run 5 supplies no Judge timing or failure evidence.
+
+### Architecture and implementation
+
+Always generating one strategy at a time would increase calls for every successful scenario. A second full regeneration would repeat the expensive path seen in Runs 4 and 5. Accepting weak prose would obscure the evidence gap. ForkCast retains the one-request success path, simplifies the initial instructions, and replaces the two row routes with one ID-checked plan. The provider still returns a complete scenario. The application alone can create an unavailable marker.
+
+- `backend/orchestrator.js` and `backend/scenario-consistency.js` handle one to six affected IDs. Missing, empty and placeholder outcome strings receive targeted diagnostics when identity and structure are safe. Each affected row gets at most one qualitative repair. A mixed invalid overview can be withheld independently. A foreign financial basis makes its row unavailable because rewording the basis would create attribution. Unsupported targets can be removed deterministically. An isolated mismatch requiring financial reconciliation can still receive one full correction. Existing unresolved measurement findings remain unverified. There is no recursive semantic retry.
+- `backend/agents/schemas.js` and `backend/validation.js` require an unavailable strategy row to contain only its ID and status. A missing overview retains the type, status and the linked rows. An exhausted narrative is withheld only after validated coverage. Full assembly checks coverage, shared activities, prior scenarios, ranking claims and measurements again. Invalid IDs, malformed structure, unsafe numerical repairs, failed comparisons and provider errors can still stop the run. Cancellation remains a cancellation.
+- `backend/decision-integrity.js` creates `assessment.scenarioGaps`. Missing rows contribute no estimates, cash movements, requirement satisfaction or objective credit. Their checks stay unknown even if Revision supplied a matching estimate. Any gap makes the comparison conditional. Judge still selects a strategy and evaluates alternatives, risks, actions and disagreements. ForkCast withholds incomplete comparisons from Judge evidence and derives the partial summary and reasons from coverage and Analyst ranking. It skips the summary and confidence requests, emits an unavailable rating without a numeric score, and validates those fields again at persistence.
+- The workspace, history, comparison, fork map, report, Markdown and print view distinguish partial evidence. The workflow still ends as `completed` when a valid partial report exists. The API contract is in [API.md](API.md). Scenario validation version 3 invalidates older scenario and patch checkpoints. Classification keeps its independent compatibility key. Partial scenarios are ineligible for reuse as complete evidence. A valid patch still needs the same original response fingerprint, model, schema, prompt, configuration and upstream evidence. No migration rewrites old records.
+- `backend/inference-telemetry.js` records `partial`, bounded field paths and issue categories without raw prose. Up to six focused calls plus the initial request can each incur the provider's existing single retry. Shorter requests can increase total prompt processing when several rows need repair.
+
+### Verification and release blockers
+
+The complete `npm test` run passed 228 tests in 18.15 seconds with zero failures, skips or cancellations. The production build passed in 1.95 seconds of Vite build time. `git diff --check` and `node --check scripts/smoke-simulator.js` passed. Real Ollama inference and browser print output were outside this verification.
+
+The original decision stayed failed at Simulator with Judge waiting and the four upstream stages completed. All three original SHA-256 values matched before and after verification.
+
+| File | SHA-256 |
+| --- | --- |
+| `data/forkcast.json` | `972DD167F58F3E38968BE6E602B954DB221D6664D13ABDA4F175514F9408FD63` |
+| `data/inference-telemetry.json` | `FB01C32F3ECE3C852FC7FEBB036B6AC92FA787FA8ACF2DE77F30278195D4F1FF` |
+| `data/component-checkpoints.json` | `B13534E77D3D1E7C89B925B47A013062CC0AC7D05AC9C1F691044A6C9895D17D` |
+
+Sanitized tests cover mixed overview and row failures, foreign financial bases, one and multiple invalid outcomes, short events, placeholders, valid sibling retention, missing or unsupported estimates, rejected numerical repairs and cross-row comparisons. They also cover missing realistic evidence despite a satisfied Revision check, conditional Judge output, withheld confidence, export text, tamper rejection, historical version 2 wording, interruption, checkpoint compatibility and the isolated diagnostic.
+
+In the three-strategy mock, the optimistic prompt fell from 4,958 to 3,966 characters. Three row repairs used 2,378, 2,145 and 2,491 characters. The clean path took one request and the repaired path four. These are measured characters including the research wrapper. They cannot predict token savings or CPU latency.
+
+Two offline exercises used separate copies of the V7 store and sidecars, synthetic failures matching the two categories and a different mock model digest. An injected second-row interruption tested restart. Both retries hit the compatible mock classification checkpoint. The first reused an accepted patch and finished with a scored report. The second withheld a rejected row, made no reuse claim for it and finished with a conditional report without a rating. All three decisions reopened. The four completed upstream stage records matched exactly. The smoke command itself was tested with injected providers for validated, partial and failed outcomes.
+
+### Isolated real-model verification after review
+
+With the existing local Ollama service running at `http://127.0.0.1:11434`, open PowerShell in the repository root and run the following command once.
+
+```powershell
+node .\scripts\smoke-simulator.js
+```
+
+The command pins `qwen3:4b`, model ID prefix `359d7dd4bcda`, Balanced and 450 seconds per request. It validates the failed V7 decision and reads its four saved stages. It uses a private temporary directory, disables research, and copies only the classification checkpoint into isolated memory for compatibility checking. A miss regenerates classification. The optimistic component always runs through the application path. It stops before realistic, pessimistic and Judge. It never opens the decision store for writing. The temporary checkpoint and telemetry files are removed on normal exit or cooperative cancellation.
+
+Read the final JSON for measured dispatch counts, per-request duration, provider token counts and stops, validation paths, categories, route, missing rows and check statuses. Exit 0 means the optimistic component validated, exit 2 identifies partial evidence or an unverified measurement fallback, and exit 1 indicates failure. A validated scenario can still have unknown or violated requirements. A partial result requires review of the missing evidence.
+
+Live inference was deliberately deferred. Release readiness still requires the real optimistic smoke result and a separate authorized end-to-end local run, including Judge, report usefulness, any evidence gaps and actual CPU time. Small-model language coverage, context headroom on longer inputs and the rate of partial results remain uncertain.

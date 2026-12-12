@@ -101,11 +101,15 @@ test('scenario outcomes accept short changes and concrete title continuations', 
     'Demand falls sharply.',
     'Cash runs out.',
     'Clients sign contracts.',
+    'Orders rebound.',
+    'Pilots convert.',
+    'Suppliers are fully booked.',
+    'Customers renew, so the pilot expands.',
     `${path.title}: Clients sign new consulting contracts.`,
     'Pessimistic scenario for the startup: Late receipts leave less cash for operating expenses.',
     `${path.title} — Renewals lag.`,
   ]) assert.deepEqual(check(sentence), [], sentence);
-  for (const label of ['', 'TBD', path.title, 'The team does some things.', 'Pessimistic scenario', 'Pessimistic scenario for consulting', 'Pessimistic scenario: Unknown.']) {
+  for (const label of ['', 'TBD', path.title, 'The team does some things.', 'Things improve.', 'Pessimistic scenario', 'Pessimistic scenario for consulting', 'Pessimistic scenario: Unknown.']) {
     assert.match(check(label)[0], /output\.outcome must describe/, label);
   }
 });

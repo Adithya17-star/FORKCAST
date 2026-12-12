@@ -2,7 +2,7 @@ import { measureKey } from './decision-measures.js';
 import { reconcileProjections } from './projection-evidence.js';
 import { reconcileCashFlow } from './cash-flow.js';
 
-export const scenarioValidationVersion = 2;
+export const scenarioValidationVersion = 3;
 
 const normalize = (text = '') => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 const words = (text) => normalize(text).split(' ').filter(Boolean);
@@ -42,8 +42,9 @@ export function completeDisagreement(text) {
 
 export function scenarioComparisonInputs(scenarios, assessment) {
   return scenarios.map((scenario) => ({
-    type: scenario.type, outcome: scenario.outcome,
+    type: scenario.type, outcome: scenario.outcome, evidenceStatus: scenario.evidenceStatus,
     strategies: scenario.strategyOutcomes.map((outcome) => {
+      if (outcome.evidenceStatus === 'unavailable') return { strategyId: outcome.strategyId, evidenceStatus: 'unavailable', projections: [] };
       const narrative = [outcome.outcome, ...outcome.assumptions, ...outcome.consequences, ...outcome.earlyWarnings, ...(outcome.risks ?? [])];
       const { entries } = reconcileProjections(outcome.projections, narrative, assessment?.version >= 7);
       reconcileCashFlow({
@@ -72,12 +73,13 @@ export function scenarioConsistencyDiagnostics(scenario, strategies, previous, a
   const issues = [];
   const add = (code, path, detail, strategyId) => issues.push({ code, path, message: `${path} ${detail}`, strategyId });
   const catalog = scenarioActivityCatalog(strategies);
-  if (previous.some((row) => scopeText(row.outcome) === scopeText(scenario.outcome))) {
+  if (scenario.outcome && previous.some((row) => scopeText(row.outcome) === scopeText(scenario.outcome))) {
     add('repeated-outcome', 'output.outcome', 'must describe a consequence distinct from earlier scenarios.');
   }
 
   const current = scenarioComparisonInputs([scenario], assessment)[0].strategies;
   for (const [index, outcome] of scenario.strategyOutcomes.entries()) {
+    if (outcome.evidenceStatus === 'unavailable') continue;
     const field = `output.strategyOutcomes[${index}]`;
     const own = strategies.find(({ id }) => id === outcome.strategyId);
     if (!own) continue;
@@ -127,7 +129,7 @@ export function scenarioConsistencyDiagnostics(scenario, strategies, previous, a
     if (missing.length) {
       add('unchanged-driver', `${field}.unchangedProjections`, `requires an explicit unchanged driver linked to an assumption for ${missing.map(({ metric, month }) => `${metric} at month ${month ?? 'unspecified'}`).join(', ')}.`, own.id);
     }
-    const rank = outcome.outcome.match(/\b(highest|lowest)\s+(?:projected\s+)?(monthly revenue|cash reserves?)\b/i);
+    const rank = outcome.outcome?.match(/\b(highest|lowest)\s+(?:projected\s+)?(monthly revenue|cash reserves?)\b/i);
     if (rank) {
       const metric = /^cash/i.test(rank[2]) ? 'cash_reserve' : 'monthly_revenue';
       const comparable = current[index].projections.filter((projection) => projection.metric === metric);
@@ -155,22 +157,6 @@ function strategyPatchSchema(item, strategyId, fields) {
   return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
 }
 
-export function scenarioFieldPatch(output, schema, issues) {
-  if (issues.some((issue) => !issue.strategyId)) return null;
-  const paths = issues.map(({ path }) => path?.match(/^output\.strategyOutcomes\[(\d+)\]\.(outcome|assumptions|consequences|risks|earlyWarnings|sharedActivities|unchangedProjections)$/));
-  if (!paths.length || !paths[0] || paths.some((match) => !match || match[1] !== paths[0][1])) return null;
-  const index = Number(paths[0][1]);
-  const row = output?.strategyOutcomes?.[index];
-  if (!row || issues.some((issue) => issue.strategyId !== row.strategyId)) return null;
-  const fields = [...new Set(paths.map((match) => match[2]))];
-  const item = schema.properties.strategyOutcomes.items.properties;
-  if (!item.strategyId.enum.includes(row.strategyId) || fields.some((field) => !item[field])) return null;
-  return {
-    index, strategyId: row.strategyId, fields,
-    schema: strategyPatchSchema(item, row.strategyId, fields),
-  };
-}
-
 // Requires a structurally valid scenario and diagnostics from that exact response.
 export function scenarioStrategyRepairs(output, schema, issues) {
   const item = schema.properties.strategyOutcomes.items.properties;
@@ -181,19 +167,24 @@ export function scenarioStrategyRepairs(output, schema, issues) {
     if (!match || !item.strategyId.enum.includes(strategyId) || output.strategyOutcomes[Number(match[1])]?.strategyId !== strategyId) return null;
     const field = match[2];
     const measurement = code === 'measurement' && field === 'projections';
-    if (!measurement && (!patchableFields.includes(field) || !item[field])) return null;
+    const foreignBasis = code === 'foreign-activity' && ['projections', 'cashFlows'].includes(field);
+    if (!measurement && !foreignBasis && (!patchableFields.includes(field) || !item[field])) return null;
     if (!byId.has(strategyId)) byId.set(strategyId, { fields: new Set(), issues: [], measurement: false });
     const plan = byId.get(strategyId);
-    if (measurement) plan.measurement = true;
+    if (foreignBasis) plan.unavailable = true;
+    else if (measurement) plan.measurement = true;
     else plan.fields.add(field);
     plan.issues.push(issue);
   }
-  if (byId.size < 2 || byId.size > 6) return null;
+  if (!byId.size || byId.size > 6) return null;
 
   return output.strategyOutcomes.flatMap((row) => {
     const { strategyId } = row;
     const plan = byId.get(strategyId);
     if (!plan) return [];
+    // Rewriting a foreign financial basis would invent attribution. Quarantine
+    // the row and its dependent claims instead of asking for new cash movements.
+    if (plan.unavailable) return [{ strategyId, fields: [], retained: { strategyId, evidenceStatus: 'unavailable' } }];
     let retained = row;
     if (plan.measurement) {
       // Keep only original structured estimates that survive reconciliation. A

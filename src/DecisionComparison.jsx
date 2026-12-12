@@ -1,5 +1,5 @@
 import React from 'react';
-import { analysisViewData, scenarioEvidence, strategyName } from './api.js';
+import { analysisViewData, scenarioEvidence, scenarioText, strategyName } from './api.js';
 import { AssessmentList } from './DecisionAssessment.jsx';
 import { visibleAgentItems } from './decision-assessment.js';
 import { feasibilityText } from './decision-matrix.js';
@@ -14,6 +14,7 @@ function ScenarioCell({ record, analysis, type, option }) {
   const outcome = analysis.scenarios.find((scenario) => scenario.type === type)?.strategyOutcomes?.find(({ strategyId }) => strategyId === option.id);
   const checks = option.assessment?.scenarios.find((entry) => entry.type === type);
   if (!outcome && !checks) return <small>No strategy-linked scenario recorded.</small>;
+  if (outcome?.evidenceStatus === 'unavailable') return <p>{scenarioText(outcome)}</p>;
   return <>
     {outcome?.outcome && <p>{outcome.outcome}</p>}
     {checks && <AssessmentList items={[...checks.checks, ...checks.cashFlows, ...checks.reconciliations, ...checks.evidenceNotes]} />}
