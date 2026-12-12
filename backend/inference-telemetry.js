@@ -12,7 +12,7 @@ const failures = new Set([
   'AGENT_VALIDATION', 'REPORT_VALIDATION', 'UNEXPECTED_ERROR',
 ]);
 const stops = new Set(['stop', 'length', 'tool_calls', 'load', 'unload']);
-const repairTypes = new Set(['outcome-only', 'scenario-fields', 'full-response']);
+const repairTypes = new Set(['outcome-only', 'scenario-fields', 'strategy-rows', 'full-response']);
 const repairOutcomes = new Set(['succeeded', 'failed', 'fallback-used', 'cancelled', 'interrupted']);
 const scenarioIssueCodes = new Set(['structure', 'outcome-detail', 'missing-detail', 'foreign-activity', 'shared-activity',
   'repeated-outcome', 'unchanged-driver', 'unsupported-ranking', 'measurement']);
@@ -29,6 +29,9 @@ const category = (code) => oneOf(failures, code) ?? 'UNEXPECTED_ERROR';
 const nsToMs = (value) => positive(value) === null ? null : value / 1_000_000;
 const maxComponents = 64;
 const maxRequests = 4;
+// One complete scenario plus at most six focused calls, each with one provider retry.
+const maxStrategyRecoveryRequests = 14;
+const requestLimit = (component) => component.repairType === 'strategy-rows' ? maxStrategyRecoveryRequests : maxRequests;
 const maxFileBytes = 8 * 1024 * 1024;
 
 const timingFields = (row) => ({
@@ -58,7 +61,14 @@ function cleanRun(row) {
           'semantic-repair': safeScenarioCodes(component.validationIssues['semantic-repair']),
         } } : {}),
         ...(component.checkpointStatus ? { checkpointStatus: oneOf(checkpointStatuses, component.checkpointStatus) } : {}),
-        requests: component.requests.slice(0, maxRequests).map(requestFields),
+        ...(component.repairType === 'strategy-rows' && component.strategyRecovery ? {
+          strategyRecovery: {
+            affectedStrategies: Math.min(6, count(component.strategyRecovery.affectedStrategies) ?? 0),
+            checkpoints: Object.fromEntries([...checkpointStatuses].map((status) =>
+              [status, Math.min(6, count(component.strategyRecovery.checkpoints?.[status]) ?? 0)])),
+          },
+        } : {}),
+        requests: component.requests.slice(0, requestLimit(component)).map(requestFields),
       })),
     })),
   };
@@ -95,7 +105,13 @@ function summarize(run) {
     ...run, ...counts(components),
     stages: run.stages.map((stage) => ({
       ...stage, ...counts(stage.components),
-      components: stage.components.map((item) => ({ ...item, ...counts([item]) })),
+      components: stage.components.map((item) => ({
+        ...item, ...counts([item]),
+        ...(item.strategyRecovery ? { strategyRecovery: {
+          ...item.strategyRecovery,
+          providerRequestCount: item.requests.filter(({ phase }) => phase === 'semantic-repair').length,
+        } } : {}),
+      })),
     })),
     failedLocation: ['failed', 'cancelled', 'interrupted'].includes(run.status)
       ? { stage: lastStage?.status === run.status ? lastStage.stage : null, component: failedComponent?.component ?? null }
@@ -184,9 +200,24 @@ class RunTelemetry {
     this.changed();
   }
 
+  strategyRecovery(affectedStrategies) {
+    if (this.component?.status !== 'running' || this.component.repairType !== 'strategy-rows') return;
+    this.component.strategyRecovery = {
+      affectedStrategies, checkpoints: Object.fromEntries([...checkpointStatuses].map((status) => [status, 0])),
+    };
+    this.changed();
+  }
+
+  strategyRecoveryCheckpoint(status) {
+    const recovery = this.component?.status === 'running' && this.component.strategyRecovery;
+    if (!recovery || !checkpointStatuses.has(status)) return;
+    recovery.checkpoints[status] += 1;
+    this.changed();
+  }
+
   dispatch(event) {
     if (this.component?.status !== 'running') return;
-    if (this.component.requests.length >= maxRequests) {
+    if (this.component.requests.length >= requestLimit(this.component)) {
       this.record.limited = true;
       this.changed();
       return;

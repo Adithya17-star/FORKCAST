@@ -2,7 +2,7 @@ import { measureKey } from './decision-measures.js';
 import { reconcileProjections } from './projection-evidence.js';
 import { reconcileCashFlow } from './cash-flow.js';
 
-export const scenarioValidationVersion = 1;
+export const scenarioValidationVersion = 2;
 
 const normalize = (text = '') => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 const words = (text) => normalize(text).split(' ').filter(Boolean);
@@ -145,6 +145,16 @@ export function scenarioConsistencyIssues(scenario, strategies, previous, assess
   return scenarioConsistencyDiagnostics(scenario, strategies, previous, assessment, options).map(({ message }) => message);
 }
 
+const narrativeFields = ['outcome', 'assumptions', 'consequences', 'earlyWarnings', 'risks'];
+const patchableFields = [...narrativeFields, 'sharedActivities', 'unchangedProjections'];
+const fieldText = (row, field) => Array.isArray(row[field]) ? row[field] : [row[field]];
+
+function strategyPatchSchema(item, strategyId, fields) {
+  const properties = Object.fromEntries(fields.map((field) => [field, item[field]]));
+  properties.strategyId = { ...item.strategyId, enum: [strategyId] };
+  return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
+}
+
 export function scenarioFieldPatch(output, schema, issues) {
   if (issues.some((issue) => !issue.strategyId)) return null;
   const paths = issues.map(({ path }) => path?.match(/^output\.strategyOutcomes\[(\d+)\]\.(outcome|assumptions|consequences|risks|earlyWarnings|sharedActivities|unchangedProjections)$/));
@@ -155,10 +165,47 @@ export function scenarioFieldPatch(output, schema, issues) {
   const fields = [...new Set(paths.map((match) => match[2]))];
   const item = schema.properties.strategyOutcomes.items.properties;
   if (!item.strategyId.enum.includes(row.strategyId) || fields.some((field) => !item[field])) return null;
-  const properties = Object.fromEntries(fields.map((field) => [field, item[field]]));
-  properties.strategyId = { ...item.strategyId, enum: [row.strategyId] };
   return {
     index, strategyId: row.strategyId, fields,
-    schema: { type: 'object', properties, required: Object.keys(properties), additionalProperties: false },
+    schema: strategyPatchSchema(item, row.strategyId, fields),
   };
+}
+
+// Requires a structurally valid scenario and diagnostics from that exact response.
+export function scenarioStrategyRepairs(output, schema, issues) {
+  const item = schema.properties.strategyOutcomes.items.properties;
+  const byId = new Map();
+  for (const issue of issues) {
+    const { path, strategyId, code } = issue;
+    const match = /^output\.strategyOutcomes\[(\d+)\]\.(\w+)$/.exec(path ?? '');
+    if (!match || !item.strategyId.enum.includes(strategyId) || output.strategyOutcomes[Number(match[1])]?.strategyId !== strategyId) return null;
+    const field = match[2];
+    const measurement = code === 'measurement' && field === 'projections';
+    if (!measurement && (!patchableFields.includes(field) || !item[field])) return null;
+    if (!byId.has(strategyId)) byId.set(strategyId, { fields: new Set(), issues: [], measurement: false });
+    const plan = byId.get(strategyId);
+    if (measurement) plan.measurement = true;
+    else plan.fields.add(field);
+    plan.issues.push(issue);
+  }
+  if (byId.size < 2 || byId.size > 6) return null;
+
+  return output.strategyOutcomes.flatMap((row) => {
+    const { strategyId } = row;
+    const plan = byId.get(strategyId);
+    if (!plan) return [];
+    let retained = row;
+    if (plan.measurement) {
+      // Keep only original structured estimates that survive reconciliation. A
+      // target restatement or conflicting value cannot seed the focused prompt.
+      const { entries } = reconcileProjections(row.projections, narrativeFields.flatMap((field) => fieldText(row, field)), true);
+      const projections = (row.projections ?? []).filter((_, index) => entries[index].evidence === 'supported');
+      if (row.projections) retained = { ...row, projections };
+      for (const field of narrativeFields) {
+        if (reconcileProjections(projections, fieldText(row, field), true).findings.length) plan.fields.add(field);
+      }
+    }
+    const fields = [...plan.fields];
+    return [{ strategyId, retained, fields, issues: plan.issues, schema: strategyPatchSchema(item, strategyId, fields) }];
+  });
 }

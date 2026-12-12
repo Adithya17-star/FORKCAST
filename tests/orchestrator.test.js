@@ -870,6 +870,181 @@ test('a bad Simulator field repair is rejected without another attempt and diagn
   assert.doesNotMatch(await fs.readFile(telemetry.file, 'utf8'), /PRIVATE-|130,000|Late receipts/);
 });
 
+function adaptiveScenarioFixture() {
+  const values = structuredClone(outputs);
+  const strategy = {
+    id: 'option-c', title: 'License the prototype', description: 'Sign a distribution agreement with a partner.',
+    rationale: 'An established network can reach more buyers.', activities: ['distribution agreement'], tradeoffs: ['Less direct control'],
+  };
+  for (const value of [values[0], values[3]]) value.strategies = [...value.strategies, strategy];
+  values[3].strategies[1].activities = ['consulting contracts'];
+  values[1].evaluations.push({ ...values[1].evaluations[1], strategyId: strategy.id, score: 60 });
+  values[2].challenges.push({ ...values[2].challenges[1], strategyId: strategy.id });
+  values[3].challengeResolutions.push({ ...values[3].challengeResolutions[1], challengeId: 'challenge-03' });
+  values[4].viableStrategyIds.push(strategy.id);
+  for (const scenario of values[4].scenarios) {
+    scenario.strategyOutcomes = [...scenario.strategyOutcomes, { ...scenario.strategyOutcomes[1], strategyId: strategy.id }].reverse();
+  }
+  values[5].alternatives.push({ strategyId: strategy.id, whyNot: 'The plan depends on an external partner commitment.' });
+  return values;
+}
+
+test('adaptive Simulator recovery preserves validated evidence and stays bounded', async (t) => {
+  const target = { metric: 'cash_reserve', unit: 'INR', month: 6, value: 200_000, basis: 'Minimum cash reserve requirement' };
+  const supported = { metric: 'monthly_revenue', unit: 'INR', month: 6, value: 30_000, basis: 'Assumes three recurring customers renew their subscriptions.' };
+  const repairedOutcomes = {
+    'option-a': 'Clients sign contracts.',
+    'option-b': 'Consulting clients renew their contracts.',
+    'option-c': 'Partners sign distribution agreements.',
+  };
+  for (const scenario of ['clean', 'all three invalid', 'mixed', 'targets only', 'wrong ID', 'foreign activity', 'cross-row ranking', 'numerical repair']) {
+    await t.test(scenario, async (t) => {
+      const store = await createStore(t);
+      const telemetry = await new InferenceTelemetryStore(store.directory).init();
+      const checkpoints = await new ComponentCheckpointStore(store.directory).init();
+      const values = adaptiveScenarioFixture();
+      const [initial] = values[4].scenarios;
+      const invalidRows = scenario === 'clean' ? [] : initial.strategyOutcomes.filter(({ strategyId }) =>
+        scenario === 'all three invalid' || strategyId !== 'option-b');
+      for (const row of invalidRows) {
+        if (scenario !== 'targets only') row.outcome = 'The team does some things.';
+        if (row.strategyId === 'option-c' || row.strategyId === 'option-a') row.projections = [target];
+        if (row.strategyId === 'option-c') row.projections.push(supported);
+        if (scenario === 'mixed' && row.strategyId === 'option-a') {
+          row.assumptions = ['Late renewals leave cash reserves of INR 180,000 at month six.'];
+        }
+      }
+      const calls = [];
+      const ollama = { modelDigest: async () => 'a'.repeat(64), chatJSON: async (prompt, options) => {
+        const { phase, schema, numPredict } = options;
+        const event = { phase, startedAt: new Date().toISOString(), attemptNumber: 1, model: 'qwen3:4b' };
+        options.onRequestStart?.(event);
+        options.onTelemetry?.({ ...event, requestDurationMs: 1, done_reason: 'stop' });
+        if (!phase.startsWith('simulator-optimistic-')) return outputForStage(options, values);
+        const strategyId = schema.properties.strategyId?.enum[0];
+        calls.push({ phase, prompt, strategyId, numPredict });
+        if (!strategyId) return structuredClone(initial);
+        assert.ok(prompt.includes('Clients sign contracts.'));
+        assert.ok(!prompt.includes(target.basis));
+        assert.ok(!prompt.includes('The team does some things.'));
+        assert.ok(!prompt.includes('180,000'));
+        assert.equal(schema.additionalProperties, false);
+        assert.equal(schema.properties.projections, undefined);
+        assert.equal(schema.properties.cashFlows, undefined);
+        const patch = { strategyId, outcome: repairedOutcomes[strategyId] };
+        if (schema.properties.assumptions) patch.assumptions = ['The ending cash reserve is unknown.'];
+        if (strategyId === 'option-c') {
+          if (scenario === 'wrong ID') patch.strategyId = 'option-a';
+          if (scenario === 'foreign activity') patch.outcome = 'Consulting clients cancel contracts.';
+          if (scenario === 'cross-row ranking') patch.outcome = 'Partners sign contracts, producing the highest monthly revenue.';
+          if (scenario === 'numerical repair') patch.outcome = 'Partners sign contracts, yielding INR 30,000 in monthly revenue at month six.';
+        }
+        return patch;
+      } };
+      const orchestrator = new DecisionOrchestrator({ store, checkpoints, telemetry, ollama });
+      const record = await orchestrator.start({ title: 'Simulate a product transition', question: 'Which approach can sustain operations?',
+        measures: { requirements: [{ id: 'reserve', label: 'Ending cash reserve', kind: 'hard',
+          metric: 'cash_reserve', unit: 'INR', operator: '>=', month: 6, value: target.value }] },
+      });
+      await waitFor(orchestrator.jobs.get(record.id));
+      await telemetry.flush();
+      const saved = await store.getDecision(record.id);
+      assert.equal(saved.stages.revision.status, 'completed', saved.error);
+      const reopened = await new InferenceTelemetryStore(store.directory).init();
+      const optimistic = reopened.forDecision(record.id)[0].stages.find(({ stage }) => stage === 'simulator').components[1];
+      const failed = ['wrong ID', 'foreign activity', 'cross-row ranking', 'numerical repair'].includes(scenario);
+      assert.equal(saved.status, failed ? 'failed' : 'completed', saved.error);
+      assert.equal(optimistic.providerRequestCount, calls.length);
+      const focused = calls.slice(1);
+      const affected = invalidRows.map(({ strategyId }) => strategyId);
+      const stopsOnFirst = failed && scenario !== 'cross-row ranking';
+      assert.deepEqual(focused.map(({ strategyId }) => strategyId),
+        scenario === 'targets only' ? [] : stopsOnFirst ? affected.slice(0, 1) : affected);
+      assert.ok(focused.every(({ prompt, numPredict }) => prompt.length < calls[0].prompt.length && numPredict < calls[0].numPredict));
+      t.diagnostic(`optimistic requests: ${calls.length}; prompt characters: ${calls.map(({ prompt }) => prompt.length).join(' + ')}`);
+      if (scenario === 'clean') {
+        assert.equal(optimistic.repairType, null);
+        assert.deepEqual(saved.stages.simulator.output.scenarios[0], initial);
+        return;
+      }
+      assert.equal(optimistic.repairType, 'strategy-rows');
+      assert.equal(optimistic.repairOutcome, failed ? 'failed' : 'succeeded');
+      assert.deepEqual(optimistic.validationIssues.initial, scenario === 'targets only' ? ['measurement'] : ['outcome-detail', 'measurement']);
+      assert.equal(optimistic.strategyRecovery.affectedStrategies, affected.length);
+      assert.equal(optimistic.strategyRecovery.providerRequestCount, focused.length);
+      if (failed) {
+        assert.equal(saved.stages.simulator.output, null);
+        assert.deepEqual(optimistic.validationIssues['semantic-repair'], [{
+          'wrong ID': 'structure', 'foreign activity': 'foreign-activity',
+          'cross-row ranking': 'unsupported-ranking', 'numerical repair': 'measurement',
+        }[scenario]]);
+        assert.equal(JSON.parse(await fs.readFile(checkpoints.file, 'utf8')).entries.length, 1);
+        return;
+      }
+      const expected = { ...initial, strategyOutcomes: initial.strategyOutcomes.map((row) => {
+        if (!affected.includes(row.strategyId)) return row;
+        return { ...row, ...(scenario !== 'targets only' ? { outcome: repairedOutcomes[row.strategyId] } : {}),
+          ...(row.projections ? { projections: row.strategyId === 'option-c' ? [supported] : [] } : {}),
+          ...(scenario === 'mixed' && row.strategyId === 'option-a' ? { assumptions: ['The ending cash reserve is unknown.'] } : {}),
+        };
+      }) };
+      assert.deepEqual(saved.stages.simulator.output.scenarios[0], expected);
+      const reserveCheck = saved.assessment.strategies.find(({ strategyId }) => strategyId === 'option-a').scenarios
+        .find(({ type }) => type === 'optimistic').checks.find(({ requirementId }) => requirementId === 'reserve');
+      assert.equal(reserveCheck.status, 'unknown');
+      assert.ok(!JSON.stringify(reopened.forDecision(record.id)).includes(target.basis));
+    });
+  }
+});
+
+test('adaptive Simulator checkpoints survive a restart and reject changed evidence or model identity', async (t) => {
+  let store = await createStore(t);
+  const values = adaptiveScenarioFixture();
+  const [initial] = values[4].scenarios;
+  const [first, second] = initial.strategyOutcomes;
+  for (const row of [first, second]) row.outcome = 'The team does some things.';
+  let digest = 'a'.repeat(64);
+  let succeed = false;
+  const attempts = [];
+  const ollama = { modelDigest: async () => digest, chatJSON: async (_prompt, options) => {
+    if (options.phase.includes('strategy-row-')) {
+      const strategyId = options.schema.properties.strategyId.enum[0];
+      attempts.push(strategyId);
+      const outcome = strategyId === first.strategyId ? 'Partners renew commitments.' : succeed ? 'Clients sign contracts.' : second.outcome;
+      return { strategyId, outcome };
+    }
+    return outputForStage(options, values);
+  } };
+  let decisionId;
+  for (const run of ['initial', 'restart', 'evidence', 'model']) {
+    if (run === 'evidence') first.earlyWarnings = ['The partner postpones its next review.'];
+    if (run === 'model') {
+      digest = 'b'.repeat(64);
+      succeed = true;
+    }
+    attempts.length = 0;
+    store = await testStore(store.directory).init();
+    const checkpoints = await new ComponentCheckpointStore(store.directory).init();
+    const telemetry = await new InferenceTelemetryStore(store.directory).init();
+    const orchestrator = new DecisionOrchestrator({ store, checkpoints, telemetry, ollama });
+    const record = run === 'initial' ? await orchestrator.start({ title: 'Resume after row failure', question: 'Which rollout is viable?' })
+      : await orchestrator.retryFailedStage(decisionId);
+    decisionId = record.id;
+    await waitFor(orchestrator.jobs.get(decisionId));
+    await telemetry.flush();
+    const saved = await store.getDecision(decisionId);
+    assert.equal(saved.stages.revision.status, 'completed', saved.error);
+    assert.equal(saved.status, succeed ? 'completed' : 'failed', saved.error);
+    assert.deepEqual(attempts, run === 'restart' ? [second.strategyId] : [first.strategyId, second.strategyId]);
+    const optimistic = telemetry.forDecision(decisionId).at(-1).stages.find(({ stage }) => stage === 'simulator').components[1];
+    assert.equal(optimistic.strategyRecovery.checkpoints.hit, run === 'restart' ? 1 : 0);
+    assert.equal(optimistic.strategyRecovery.checkpoints.invalidated, ['evidence', 'model'].includes(run) ? 1 : 0);
+    const { entries } = JSON.parse(await fs.readFile(checkpoints.file, 'utf8'));
+    assert.ok(!JSON.stringify(entries).includes(second.outcome));
+    assert.equal(entries.length, succeed ? 0 : 2);
+  }
+});
+
 test('Judge repairs selection of an option that fails a hard constraint and persists the assessment', async (t) => {
   const store = await createStore(t);
   const values = structuredClone(outputs);

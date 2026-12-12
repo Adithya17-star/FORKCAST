@@ -18,7 +18,7 @@ import { eligibleRecommendationIds, evaluateDecision, judgeComplianceIssues } fr
 import { judgeActionIssues, judgeRequirementNarrativeIssues, judgeRequirementTargets, requirementVerificationAction } from './judge-requirements.js';
 import { narrativeMeasurements, reconcileProjections } from './projection-evidence.js';
 import { cashFlowPrompt, cashMovements, hasCashFlowScope } from './cash-flow.js';
-import { completeDisagreement, scenarioActivityCatalog, scenarioComparisonInputs, scenarioConsistencyDiagnostics, scenarioFieldPatch, scenarioValidationVersion } from './scenario-consistency.js';
+import { completeDisagreement, scenarioActivityCatalog, scenarioComparisonInputs, scenarioConsistencyDiagnostics, scenarioFieldPatch, scenarioStrategyRepairs, scenarioValidationVersion } from './scenario-consistency.js';
 
 const sequence = ['strategist', 'analyst', 'devilsAdvocate', 'revision', 'simulator', 'judge'];
 const stageLabel = { strategist: 'Strategist builds options', analyst: 'Analyst compares options', devilsAdvocate: "Devil's Advocate stress-tests options", revision: 'Strategist revises the recommendation', simulator: 'Simulator explores three futures', judge: 'Orchestrator synthesizes the report' };
@@ -1293,7 +1293,7 @@ export class DecisionOrchestrator {
   }
 
   async checkpointComponent(job, options, component, prompt, schema, budget, validate, generate) {
-    const { signal, stage, modelDigest, checkpointScope, checkpointDependencies, settingsSnapshot } = options;
+    const { signal, stage, modelDigest, checkpointScope, checkpointDependencies, settingsSnapshot, strategyRecovery } = options;
     const active = () => !signal?.aborted && this.jobs.get(job.id) === job;
     const key = modelDigest && checkpointScope && checkpointFingerprint([
       checkpointScope, modelDigest, component, checkpointDependencies,
@@ -1306,7 +1306,9 @@ export class DecisionOrchestrator {
       cached = { status: 'invalidated' };
     }
     if (signal?.aborted || (key && !active())) throw abortError();
-    if (this.checkpoints) job.trace?.checkpoint(cached?.status ?? (key ? 'miss' : 'unavailable'));
+    const checkpointStatus = cached?.status ?? (key ? 'miss' : 'unavailable');
+    if (strategyRecovery) job.trace?.strategyRecoveryCheckpoint(this.checkpoints ? checkpointStatus : 'unavailable');
+    else if (this.checkpoints) job.trace?.checkpoint(checkpointStatus);
     const output = cached?.status === 'hit' ? cached.output : await generate();
     if (key && cached?.status !== 'hit' && active() && !validate(output).length) {
       const confirmed = await this.ollama.modelDigest(settingsSnapshot, signal);
@@ -1314,7 +1316,7 @@ export class DecisionOrchestrator {
     }
     if (signal?.aborted || (key && !active())) throw abortError();
     if (stage === 'judge') checkpointDependencies?.push(checkpointFingerprint(output));
-    job.trace?.finishComponent();
+    if (!strategyRecovery) job.trace?.finishComponent();
     return output;
   }
 
@@ -1465,16 +1467,82 @@ export class DecisionOrchestrator {
       this.inferUncachedComponent(job, stage, component, prompt, schema, budget, inferenceBase, validate, validateAfterRepair, fallback));
   }
 
+  async recoverScenarioStrategies(job, component, original, repairs, inferenceBase, call, componentLabel, scenarioSchema) {
+    const { scenarioDiagnostics, scenarioRepairContext, signal, runId } = inferenceBase;
+    const originalFingerprint = checkpointFingerprint(original);
+    const checkpointSlots = [];
+    const replace = (scenario, strategyId, row) => ({
+      ...scenario,
+      strategyOutcomes: scenario.strategyOutcomes.map((outcome) => outcome.strategyId === strategyId ? row : outcome),
+    });
+    const plannedRows = new Map(repairs.map(({ strategyId, retained }) => [strategyId, retained]));
+    const base = { ...original, strategyOutcomes: original.strategyOutcomes.map((row) => plannedRows.get(row.strategyId) ?? row) };
+    let assembled = base;
+    const fail = (issues, diagnostics) => {
+      job.trace?.validation('semantic-repair', diagnostics);
+      logSimulatorValidation({ decisionId: job.id, runId, component, repairAttempt: 1, repair: 'strategy-rows', issues, schema: scenarioSchema });
+      throw new OllamaError(`${componentLabel} failed validation. ${issues.slice(0, 5).join('; ')}`, 'AGENT_VALIDATION', 502);
+    };
+    try {
+      for (const [index, plan] of repairs.entries()) {
+        if (signal?.aborted) throw abortError();
+        const { strategyId, retained, fields, schema } = plan;
+        if (!fields.length) continue; // Removing unsupported projections was sufficient.
+        const { strategy, activityCatalog, earlierOutcomes } = scenarioRepairContext(strategyId);
+        const prompt = simulatorPrompt('Simulator · Focused Strategy Repair',
+          `Return only strategyId and these fields for strategy ID ${strategyId}: ${fields.join(', ')}. Start an outcome with a concrete actor and event, such as "Clients sign contracts." or "Pilot delays push back renewals." Use the examples as formats, not as evidence. Ground the consequence in this strategy and this scenario. Give observable details or use "unknown" when an assumption, risk or warning cannot be supported. Use a sharedActivities link only for a concrete relationship to a supplied activity. A requirement is a target, not an estimate or proof of compliance. A cash reserve projection is reconciled only when supported cash movements account for the ending balance. Keep repaired prose qualitative. State that the estimate is unknown when the evidence is insufficient. Do not invent figures or cash movements or return projections or cashFlows.`, {
+            scenarioType: original.type, scenarioOutcome: original.outcome,
+            strategy: { id: strategy.id, title: strategy.title, description: clip(strategy.description, 400),
+              rationale: clip(strategy.rationale, 200), activities: strategy.activities },
+            activityCatalog,
+            earlierOutcomes: earlierOutcomes.map(({ type, outcome }) => ({ type, outcome })),
+            retainedFields: Object.fromEntries(Object.entries(retained).filter(([field]) => !fields.includes(field))),
+            validationIssues: plan.issues.map(({ code, path }) => ({ code, field: path.split('.').at(-1) })),
+          }, 'concise');
+        const budget = Math.min(500, 140 + fields.length * 75);
+        const validatePatch = (patch) => {
+          const structural = schemaOutputIssues(schema, patch);
+          if (structural.length) return structural.map((message) => ({ code: 'structure', message }));
+          const prose = ['outcome', 'assumptions', 'consequences', 'earlyWarnings', 'risks'].flatMap((field) => patch[field] ?? []);
+          if (narrativeMeasurements(prose, true).length) return [{
+            code: 'measurement', message: 'The strategy repair must keep revised prose qualitative and preserve numerical estimates in structured evidence.',
+          }];
+          return scenarioDiagnostics(replace(base, strategyId, { ...retained, ...patch }))
+            .filter((issue) => issue.code === 'structure' || issue.strategyId === strategyId);
+        };
+        const patch = await this.checkpointComponent(job, {
+          ...inferenceBase, stage: 'simulator', strategyRecovery: true, checkpointSlots,
+          checkpointDependencies: [...inferenceBase.checkpointDependencies, originalFingerprint],
+        }, `${component}-strategy-row-${strategyId}`, prompt, schema, budget,
+        (value) => validatePatch(value).map(({ message }) => message),
+        () => call(prompt, `simulator-${component}-strategy-row-${index + 1}-semantic-repair`, schema, budget));
+        const diagnostics = validatePatch(patch).filter(({ code }) => code !== 'unsupported-ranking');
+        if (diagnostics.length) fail(diagnostics.map(({ message }) => message), diagnostics);
+        assembled = replace(assembled, strategyId, { ...retained, ...patch });
+      }
+      // A row checkpoint cannot attest to the final comparison. Check the
+      // scenario envelope, coverage and all cross-row relationships together.
+      const diagnostics = scenarioDiagnostics(assembled);
+      if (diagnostics.length) {
+        if (checkpointSlots.length) await this.checkpoints.discard(checkpointSlots);
+        fail(diagnostics.map(({ message }) => message), diagnostics);
+      }
+      return assembled;
+    } finally {
+      inferenceBase.checkpointSlots?.push(...checkpointSlots);
+    }
+  }
+
   async inferUncachedComponent(job, stage, component, prompt, schema, budget, inferenceBase, validate, validateAfterRepair, fallback) {
     const componentLabel = `${stageLabel[stage]} component ${component}`;
     const componentPhase = `${stage}-${component}`;
     let providerAttemptNumber = 0;
-    const call = async (requestPrompt, phase, requestSchema = schema) => {
+    const call = async (requestPrompt, phase, requestSchema = schema, requestBudget = budget) => {
       if (inferenceBase.signal?.aborted) throw abortError();
       const options = {
         ...inferenceBase,
         schema: requestSchema,
-        numPredict: budget,
+        numPredict: requestBudget,
         stage,
         phase,
         onTelemetry: (event) => inferenceBase.onTelemetry?.({
@@ -1531,14 +1599,20 @@ export class DecisionOrchestrator {
         ['outcome-detail', 'repeated-outcome'].includes(initialDiagnostics[0].code);
       const patch = job.record.integrityVersion >= 7 && initialDiagnostics && !repairOutcome
         ? scenarioFieldPatch(output, schema, initialDiagnostics) : null;
-      const repair = repairOutcome ? 'outcome-only' : patch ? 'scenario-fields' : 'full-response';
+      const strategyRepairs = job.record.integrityVersion >= 7 && initialDiagnostics && !repairOutcome && !patch
+        ? scenarioStrategyRepairs(output, schema, initialDiagnostics) : null;
+      const repair = repairOutcome ? 'outcome-only' : patch ? 'scenario-fields' : strategyRepairs ? 'strategy-rows' : 'full-response';
       job.trace?.repair(repair);
+      if (strategyRepairs) job.trace?.strategyRecovery(strategyRepairs.length);
       if (initialDiagnostics) job.trace?.validation?.('initial', initialDiagnostics);
       if (stage === 'simulator') logSimulatorValidation({ decisionId: job.id, runId: inferenceBase.runId, component, repairAttempt: 0, repair, issues, output, schema });
       this.publish(job, 'stage', {
         stage, status: 'thinking', label: `Correcting ${stageLabel[stage]} ${component}`,
         repairAttempt: true, validationErrors: issues.slice(0, 8),
       });
+      if (strategyRepairs) {
+        return this.recoverScenarioStrategies(job, component, output, strategyRepairs, inferenceBase, call, componentLabel, schema);
+      }
       const repairPrompt = repairOutcome
         ? simulatorPrompt('Simulator · Scenario Outcome Repair',
           'Return exactly one JSON object containing only outcome. Write one concrete sentence that describes a change or consequence shared by, or grounded in, the supplied strategy outcomes. Avoid standalone titles and new numerical claims. The application preserves all existing strategy outcomes.', {
@@ -1774,7 +1848,7 @@ export class DecisionOrchestrator {
           })),
         }, settings.style);
       const scenarioRules = consistent
-        ? ' Give each strategy a concrete risk or explicitly say unknown. Borrow a different strategy activity only with a sharedActivities entry naming its strategyId, activity and concrete relationship. Differentiate the outcomes from earlier scenarios. A repeated projection is allowed when unchangedProjections names the same metric, unit and month and explains the stable driver with a zero-based assumptionIndex pointing to this outcome. Do not change numbers solely to make them different.'
+        ? ' Write each outcome as an observable event or consequence, for example "Clients sign contracts." Give each strategy a concrete risk or explicitly say unknown. Borrow a different strategy activity only with a sharedActivities entry naming its strategyId, activity and concrete relationship. Differentiate the outcomes from earlier scenarios. A repeated projection is allowed when unchangedProjections names the same metric, unit and month and explains the stable driver with a zero-based assumptionIndex pointing to this outcome. Do not change numbers solely to make them different. A requirement is a target. Report an estimate only from supporting evidence. Omit projections for unknown values and never invent cash movements.'
         : '';
       const scenario = await this.inferComponent(job, 'simulator', type, `${scenarioPrompt}${cashFlow ? `\n\n${cashFlowPrompt}` : ''}${scenarioRules}`, schema,
         simulatorScenarioBudget(settings.style, viableStrategies.length, projectionCount) + (cashFlow ? viableStrategies.length * 160 : 0),
