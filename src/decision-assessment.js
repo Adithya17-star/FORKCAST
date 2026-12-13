@@ -152,7 +152,8 @@ export function assessmentViewData(assessment, strategyName) {
   }));
   return {
     noFullyCompliant: assessment.noFullyCompliant ? 'No fully compliant strategy has been identified.' : null,
-    readiness: assessment.recommendation?.status === 'conditional' ? 'Conditional recommendation'
+    readiness: assessment.recommendation?.status === 'insufficient' ? 'Insufficient evidence for a recommendation'
+      : assessment.recommendation?.status === 'conditional' ? 'Conditional recommendation'
       : assessment.recommendation?.status === 'ready' ? 'Recommendation supported by recorded checks' : null,
     blockers: assessment.recommendation?.blockers ?? [],
     facts: assessment.facts.map((item) => `${metric(item.metric)} · ${quantity(item.value, item.unit)}${month(item.month)}`),

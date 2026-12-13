@@ -2,7 +2,7 @@ import { measureKey } from './decision-measures.js';
 import { reconcileProjections } from './projection-evidence.js';
 import { reconcileCashFlow } from './cash-flow.js';
 
-export const scenarioValidationVersion = 3;
+export const scenarioValidationVersion = 4;
 
 const normalize = (text = '') => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 const words = (text) => normalize(text).split(' ').filter(Boolean);
@@ -40,6 +40,11 @@ export function completeDisagreement(text) {
   return !/\b(?:without|because|and|or|but|due to|based on|to|with|after|if|such as|which|while|for|of)[.!?][”'"]?$/i.test(trimmed);
 }
 
+export function scenarioOverview(type, rows) {
+  const count = rows.filter((row) => row?.outcome).length;
+  return type + ' scenario coverage includes ' + count + ' of ' + rows.length + ' available strategy outcomes.';
+}
+
 export function scenarioComparisonInputs(scenarios, assessment) {
   return scenarios.map((scenario) => ({
     type: scenario.type, outcome: scenario.outcome, evidenceStatus: scenario.evidenceStatus,
@@ -47,7 +52,7 @@ export function scenarioComparisonInputs(scenarios, assessment) {
       if (outcome.evidenceStatus === 'unavailable') return { strategyId: outcome.strategyId, evidenceStatus: 'unavailable', projections: [] };
       const narrative = [outcome.outcome, ...outcome.assumptions, ...outcome.consequences, ...outcome.earlyWarnings, ...(outcome.risks ?? [])];
       const { entries } = reconcileProjections(outcome.projections, narrative, assessment?.version >= 7);
-      reconcileCashFlow({
+      if (!outcome.evidenceGaps?.includes('cash')) reconcileCashFlow({
         facts: assessment?.facts ?? [], requirements: assessment?.requirements ?? [], horizon: assessment?.horizon,
         entries, rows: outcome.cashFlows,
       }, () => {});
@@ -71,9 +76,9 @@ function supportsUnchanged(outcome, projection) {
 
 export function scenarioConsistencyDiagnostics(scenario, strategies, previous, assessment, { historicalLanguage = false } = {}) {
   const issues = [];
-  const add = (code, path, detail, strategyId) => issues.push({ code, path, message: `${path} ${detail}`, strategyId });
+  const add = (code, path, detail, strategyId, metadata) => issues.push({ code, path, message: `${path} ${detail}`, strategyId, ...metadata });
   const catalog = scenarioActivityCatalog(strategies);
-  if (scenario.outcome && previous.some((row) => scopeText(row.outcome) === scopeText(scenario.outcome))) {
+  if (scenario.outcome && scenario.outcome !== scenarioOverview(scenario.type, scenario.strategyOutcomes) && previous.some((row) => scopeText(row.outcome) === scopeText(scenario.outcome))) {
     add('repeated-outcome', 'output.outcome', 'must describe a consequence distinct from earlier scenarios.');
   }
 
@@ -111,23 +116,25 @@ export function scenarioConsistencyDiagnostics(scenario, strategies, previous, a
       add('missing-detail', `${field}.risks`, 'must describe a strategy-specific risk or say it is unknown.', own.id);
     }
     for (const [name, values] of Object.entries(evidence)) {
-      const conflict = outside.find(({ id, activity, reference }) => values.some((value) => {
+      const conflicts = values.map((value) => outside.find(({ id, activity, reference }) => {
         const text = canonicalActivities(value);
         return phrases(reference ? normalize(value) : text, activity) && !linked.some((link) =>
           reference ? link.id === id && link.reference === activity : link.activity === activity);
       }));
-      if (conflict && !historicalLanguage) add('foreign-activity', `${field}.${name}`, `references an unrelated activity of ${conflict.id}. Use this strategy's evidence or record an explicit shared activity.`, own.id);
+      const conflict = conflicts.find(Boolean);
+      if (conflict && !historicalLanguage) add('foreign-activity', `${field}.${name}`, `references an unrelated activity of ${conflict.id}. Use this strategy's evidence or record an explicit shared activity.`, own.id,
+        { indexes: conflicts.flatMap((match, index) => match ? [index] : []) });
     }
 
     const prior = previous.flatMap((row) => row.strategies.filter(({ strategyId }) => strategyId === outcome.strategyId));
-    if (prior.some((row) => scopeText(row.outcome) === scopeText(outcome.outcome))) {
+    if (outcome.outcome && prior.some((row) => scopeText(row.outcome) === scopeText(outcome.outcome))) {
       add('repeated-outcome', `${field}.outcome`, 'must explain a consequence distinct from earlier scenarios for this strategy.', own.id);
     }
     const missing = current[index].projections.filter((projection) => prior.some((row) =>
       row.projections.some((earlier) => measureKey(earlier) === measureKey(projection) && earlier.value === projection.value)) &&
       !supportsUnchanged(outcome, projection));
     if (missing.length) {
-      add('unchanged-driver', `${field}.unchangedProjections`, `requires an explicit unchanged driver linked to an assumption for ${missing.map(({ metric, month }) => `${metric} at month ${month ?? 'unspecified'}`).join(', ')}.`, own.id);
+      add('unchanged-driver', `${field}.unchangedProjections`, `requires an explicit unchanged driver linked to an assumption for ${missing.map(({ metric, month }) => `${metric} at month ${month ?? 'unspecified'}`).join(', ')}.`, own.id, { disputedKeys: missing.map(measureKey), disputedCash: missing.some((item) => item.metric === 'cash_reserve') });
     }
     const rank = outcome.outcome?.match(/\b(highest|lowest)\s+(?:projected\s+)?(monthly revenue|cash reserves?)\b/i);
     if (rank) {
@@ -157,6 +164,19 @@ function strategyPatchSchema(item, strategyId, fields) {
   return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
 }
 
+// Omit rejected claims. Empty lists and explicit unknowns carry no evidence.
+export function omitEvidence(row, fields) {
+  const result = { ...row, evidenceGaps: [...new Set([...(row.evidenceGaps ?? []), ...fields])] };
+  for (const field of fields) {
+    if (field === 'outcome' || field === 'repeated-outcome') delete result.outcome;
+    else if (field === 'cash') delete result.cashFlows;
+    else if (field === 'measurement') continue;
+    else if (['assumptions', 'earlyWarnings', 'risks'].includes(field)) result[field] = ['unknown'];
+    else result[field] = [];
+  }
+  return result;
+}
+
 // Requires a structurally valid scenario and diagnostics from that exact response.
 export function scenarioStrategyRepairs(output, schema, issues) {
   const item = schema.properties.strategyOutcomes.items.properties;
@@ -171,8 +191,12 @@ export function scenarioStrategyRepairs(output, schema, issues) {
     if (!measurement && !foreignBasis && (!patchableFields.includes(field) || !item[field])) return null;
     if (!byId.has(strategyId)) byId.set(strategyId, { fields: new Set(), issues: [], measurement: false });
     const plan = byId.get(strategyId);
-    if (foreignBasis) plan.unavailable = true;
+    if (code === 'unchanged-driver') {
+      plan.disputedKeys = issue.disputedKeys;
+      plan.disputedCash = issue.disputedCash;
+    } else if (foreignBasis) plan[field] = issue.indexes ?? true;
     else if (measurement) plan.measurement = true;
+    else if (code === 'repeated-outcome') plan.repeated = true;
     else plan.fields.add(field);
     plan.issues.push(issue);
   }
@@ -182,19 +206,31 @@ export function scenarioStrategyRepairs(output, schema, issues) {
     const { strategyId } = row;
     const plan = byId.get(strategyId);
     if (!plan) return [];
-    // Rewriting a foreign financial basis would invent attribution. Quarantine
-    // the row and its dependent claims instead of asking for new cash movements.
-    if (plan.unavailable) return [{ strategyId, fields: [], retained: { strategyId, evidenceStatus: 'unavailable' } }];
-    let retained = row;
-    if (plan.measurement) {
-      // Keep only original structured estimates that survive reconciliation. A
-      // target restatement or conflicting value cannot seed the focused prompt.
+    let retained = { ...row };
+    if (plan.measurement || plan.cashFlows || plan.projections || plan.disputedKeys) {
       const { entries } = reconcileProjections(row.projections, narrativeFields.flatMap((field) => fieldText(row, field)), true);
-      const projections = (row.projections ?? []).filter((_, index) => entries[index].evidence === 'supported');
-      if (row.projections) retained = { ...row, projections };
+      // A foreign basis or an unexplained duplicate invalidates that measurement, not its siblings.
+      const keys = new Set(plan.disputedKeys);
+      entries.forEach((entry, index) => {
+        if (plan.projections === true || plan.projections?.includes(index)) keys.add(measureKey(entry));
+      });
+      const cash = Boolean(plan.cashFlows || plan.disputedCash) || entries.some((entry) => entry.metric === 'cash_reserve' &&
+        (entry.evidence !== 'supported' || keys.has(measureKey(entry))));
+      if (retained.unchangedProjections) retained.unchangedProjections = retained.unchangedProjections.filter((item) => !keys.has(measureKey(item)));
+      const projections = (retained.projections ?? []).filter((_, index) =>
+        entries[index].evidence === 'supported' && !keys.has(measureKey(entries[index])) && !(cash && entries[index].metric === 'cash_reserve'));
+      if (retained.projections) retained.projections = projections;
+      retained = omitEvidence(retained, cash ? ['measurement', 'cash'] : ['measurement']);
       for (const field of narrativeFields) {
-        if (reconcileProjections(projections, fieldText(row, field), true).findings.length) plan.fields.add(field);
+        if (reconcileProjections(projections, fieldText(row, field), true).findings.length) {
+          retained = omitEvidence(retained, [field]);
+          plan.fields.delete(field);
+        }
       }
+    }
+    if (plan.repeated) {
+      retained = omitEvidence(retained, ['repeated-outcome']);
+      plan.fields.delete('outcome');
     }
     const fields = [...plan.fields];
     return [{ strategyId, retained, fields, issues: plan.issues, schema: strategyPatchSchema(item, strategyId, fields) }];

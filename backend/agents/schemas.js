@@ -91,6 +91,10 @@ export function assembledScenarioSchema(providerSchema) {
   const complete = structuredClone(providerSchema);
   const { type, strategyOutcomes } = complete.properties;
   const row = strategyOutcomes.items;
+  row.properties.evidenceGaps = array({ type: 'string', enum: [
+    'outcome', 'repeated-outcome', 'measurement', 'cash', 'assumptions', 'earlyWarnings', 'consequences', 'risks', 'sharedActivities', 'unchangedProjections',
+  ] }, 1, 10);
+  row.required = row.required.filter((key) => key !== 'outcome');
   strategyOutcomes.items = { anyOf: [row, object({ strategyId: row.properties.strategyId, evidenceStatus: unavailable })] };
   return { anyOf: [complete, object({ type, evidenceStatus: unavailable, strategyOutcomes })] };
 }

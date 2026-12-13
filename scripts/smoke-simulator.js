@@ -17,8 +17,9 @@ const settings = { model: 'qwen3:4b', style: 'balanced', timeoutMs: 450_000, oll
 const upstream = ['strategist', 'analyst', 'devilsAdvocate', 'revision'];
 
 // This entry point owns no writable decision store. Only the classification
-// checkpoint is eligible for reuse, so the optimistic request always runs.
-export async function smokeSimulator({ sourceDirectory, decisionId, ollama, signal }) {
+// checkpoint is eligible for reuse, so each requested scenario always runs.
+export async function smokeSimulator({ sourceDirectory, decisionId, ollama, signal, scenario = 'optimistic' }) {
+  if (!['optimistic', 'realistic', 'pessimistic', 'all'].includes(scenario)) throw new Error('Expected optimistic, realistic, pessimistic or all.');
   const source = JSON.parse(await fs.readFile(path.join(sourceDirectory, 'forkcast.json'), 'utf8'));
   const record = source.decisions.find(({ id }) => id === decisionId);
   if (!record || record.integrityVersion !== 7 || record.status !== 'failed' || record.stages?.simulator?.status !== 'failed' ||
@@ -46,7 +47,7 @@ export async function smokeSimulator({ sourceDirectory, decisionId, ollama, sign
     trace.startStage('simulator');
     let result = 'failed';
     let unavailableRows = 0;
-    let overviewUnavailable = false;
+    let gaps = [];
     let checks = [];
     try {
       const context = { decision: record.question, constraints: record.constraints };
@@ -54,21 +55,27 @@ export async function smokeSimulator({ sourceDirectory, decisionId, ollama, sign
         stage: 'simulator', runId, runNumber: 1, signal, settingsSnapshot: settings, modelDigest,
         checkpointScope: stageCheckpointScope(record, 'simulator', settings, outputs), checkpointSlots: [],
       };
-      const { classification, scenarios } = await runner.generateScenarioComponents(job, context, outputs, settings, options, ['optimistic']);
-      const assessment = evaluateDecision(record, { ...outputs, simulator: { ...classification, scenarios } });
-      checks = assessment.strategies.flatMap((strategy) => strategy.scenarios[0].checks.map(({ status }) => status));
-      unavailableRows = scenarios[0].strategyOutcomes.filter((row) => row.evidenceStatus === 'unavailable').length;
-      overviewUnavailable = scenarios[0].evidenceStatus === 'unavailable';
+      let simulator;
+      if (scenario === 'all') simulator = await runner.generateSimulator(job, context, outputs, settings, options);
+      else {
+        const { classification, scenarios } = await runner.generateScenarioComponents(job, context, outputs, settings, options, [scenario]);
+        simulator = { ...classification, scenarios };
+      }
+      const assessment = evaluateDecision({ ...record, scenarioValidationVersion: 4 }, { ...outputs, simulator });
+      gaps = assessment.scenarioGaps ?? [];
+      checks = assessment.strategies.flatMap(({ strategyId, scenarios }) => scenarios.flatMap(({ type, checks }) =>
+        checks.map(({ status, requirementId }) => ({ strategyId, type, requirementId, status }))));
+      unavailableRows = simulator.scenarios.flatMap((item) => item.strategyOutcomes).filter((row) => !row.outcome).length;
       if (await ollama.modelDigest(settings, signal) !== modelDigest) throw new Error('Model identity changed.');
       trace.finishRun('completed');
-      const optimistic = telemetry.forDecision(decisionId)[0].stages[0].components.at(-1);
-      result = assessment.scenarioGaps || optimistic.repairOutcome === 'fallback-used' ? 'partial' : 'validated';
+      result = gaps.length || telemetry.forDecision(decisionId)[0].stages[0].components.some((item) =>
+        item.repairOutcome === 'fallback-used') ? 'partial' : 'validated';
     } catch (error) {
       trace.finishRun(signal?.aborted ? 'cancelled' : 'failed', error.code);
     }
     const run = telemetry.forDecision(decisionId)[0];
     return {
-      result, model: settings.model, modelId: modelDigest.slice(0, 12), unavailableRows, overviewUnavailable,
+      result, model: settings.model, modelId: modelDigest.slice(0, 12), scenario, unavailableRows, gaps,
       checks, durationMs: run.durationMs, providerRequests: run.providerRequestCount,
       promptTokens: run.promptTokens, generatedTokens: run.generatedTokens, failureCategory: run.failureCategory,
       components: run.stages[0].components.map((item) => ({
@@ -93,7 +100,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const ollama = new OllamaClient(async () => settings);
   try {
     const summary = await smokeSimulator({
-      sourceDirectory: path.join(projectRoot, 'data'), decisionId: benchmarkId, ollama, signal: controller.signal,
+      scenario: process.argv[2], sourceDirectory: path.join(projectRoot, 'data'), decisionId: benchmarkId, ollama, signal: controller.signal,
     });
     console.log(JSON.stringify(summary, null, 2));
     process.exitCode = summary.result === 'validated' ? 0 : summary.result === 'partial' ? 2 : 1;

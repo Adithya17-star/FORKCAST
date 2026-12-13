@@ -1,9 +1,9 @@
 import { serviceBaseUrl } from './service-url.js';
 import { isDeepStrictEqual } from 'node:util';
 import { decisionMeasuresSchema, outputSchemas, withheldConfidenceSchema } from './agents/schemas.js';
-import { eligibleRecommendationIds, evaluateDecision, judgeComplianceIssues, partialJudgeSummary } from './decision-integrity.js';
+import { eligibleRecommendationIds, evaluateDecision, judgeComplianceIssues, partialJudgeSummary, insufficientJudge } from './decision-integrity.js';
 import { judgeActionIssues, judgeRequirementNarrativeIssues, judgeRequirementTargets } from './judge-requirements.js';
-import { completeDisagreement, scenarioComparisonInputs, scenarioConsistencyIssues } from './scenario-consistency.js';
+import { completeDisagreement, scenarioOverview, scenarioComparisonInputs, scenarioConsistencyIssues } from './scenario-consistency.js';
 import { measureKey } from './decision-measures.js';
 
 const text = (value, max = 4000) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
@@ -64,6 +64,15 @@ function schemaIssues(schema, value, field = 'output') {
   const fail = (message) => issues.push(`${field} ${message}`);
   if (schema.type === 'object') {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return [`${field} must be an object`];
+    if (schema.properties.evidenceGaps) {
+      const gaps = Array.isArray(value.evidenceGaps) ? value.evidenceGaps : [];
+      if (gaps.some((key) => ['outcome', 'repeated-outcome'].includes(key)) === Object.hasOwn(value, 'outcome')) {
+        fail('must contain either a consequence or an explicit outcome gap');
+      }
+      if (gaps.includes('cash') && (value.cashFlows || Array.isArray(value.projections) && value.projections.some((item) => item?.metric === 'cash_reserve'))) {
+        fail('cannot contain cash evidence while cash is disputed');
+      }
+    }
     for (const key of schema.required ?? []) if (!Object.hasOwn(value, key)) issues.push(`${field}.${key} is required`);
     for (const [key, item] of Object.entries(value)) {
       if (!Object.hasOwn(schema.properties, key)) {
@@ -145,6 +154,12 @@ export function agentOutputIssues(stage, value, {
   }
   if (['judge', 'report'].includes(stage) && value?.confidence?.level === 'unavailable') {
     schema = { ...schema, properties: { ...schema.properties, confidence: withheldConfidenceSchema } };
+  }
+  if (['judge', 'report'].includes(stage) && value?.recommendedStrategyId === undefined && value?.confidence?.level === 'unavailable') {
+    schema = { ...schema, required: schema.required.filter((key) => key !== 'recommendedStrategyId') };
+    if (value.analystScoreReview || Object.entries(insufficientJudge).some(([key, item]) => !isDeepStrictEqual(value[key], item))) {
+      return ['An abstention must use the verified insufficient-evidence decision.'];
+    }
   }
   const issues = schemaOutputIssues(schema, value, { allowPlaceholders });
   if (issues.length) return issues.slice(0, 30);
@@ -410,11 +425,13 @@ export function scenarioDetailDiagnostics(scenario, strategies, { historicalLang
     if (scenarioHeading.test(normalized)) return false;
     return concrete(normalized) || (historicalLanguage && normalized.split(' ').length >= 4);
   };
-  if (scenario.evidenceStatus !== 'unavailable' && !meaningfulOutcome(scenario.outcome ?? '')) add('outcome-detail', 'output.outcome', scenarioOutcomeIssue);
+  if (scenario.evidenceStatus !== 'unavailable' && scenario.outcome !== scenarioOverview(scenario.type, scenario.strategyOutcomes) && !meaningfulOutcome(scenario.outcome ?? '')) add('outcome-detail', 'output.outcome', scenarioOutcomeIssue);
   scenario.strategyOutcomes.forEach((outcome, index) => {
     if (outcome.evidenceStatus === 'unavailable') return;
     const path = `output.strategyOutcomes[${index}]`;
-    if (!meaningfulOutcome(outcome.outcome ?? '')) add('outcome-detail', `${path}.outcome`, `${path}.outcome must describe a strategy-specific event or consequence.`, outcome.strategyId);
+    const withheld = outcome.evidenceGaps?.some((field) => ['outcome', 'repeated-outcome'].includes(field));
+    if (withheld && outcome.outcome !== undefined) issues.push({ code: 'structure', message: 'A missing consequence cannot include an outcome.' });
+    if (!withheld && !meaningfulOutcome(outcome.outcome ?? '')) add('outcome-detail', `${path}.outcome`, `${path}.outcome must describe a strategy-specific event or consequence.`, outcome.strategyId);
     for (const field of ['assumptions', 'earlyWarnings']) {
       if (!(outcome[field]?.length) || outcome[field].some((item) => {
         const text = normalizedScenarioText(item);
@@ -587,6 +604,7 @@ export function workflowOutputIssues(stage, output, previous = {}, {
   }
 
   if (stage === 'judge') {
+    if (isDeepStrictEqual(output, insufficientJudge)) return issues;
     const chosenId = output.recommendedStrategyId;
     issues.push(...judgeRecommendationIssues(output, { revision: previous.revision, analyst: previous.analyst }));
     const alternativeIds = output.alternatives.map((item) => item.strategyId);
@@ -658,7 +676,9 @@ export function decisionIntegrityIssues(record, options = {}) {
     const expected = evaluateDecision(record, outputs);
     if (!isDeepStrictEqual(record.assessment, expected)) issues.push('Saved decision assessment must match the supplied inputs and validated stage outputs.');
     if (outputs.simulator?.excludedStrategies?.length) issues.push('Phase 1 scenarios must cover all revised strategies.');
-    if (outputs.judge && (!eligibleRecommendationIds(expected).includes(outputs.judge.recommendedStrategyId) || judgeComplianceIssues(outputs.judge, expected, outputs.judge.recommendedStrategyId).length)) {
+    const abstained = isDeepStrictEqual(outputs.judge, insufficientJudge);
+    if (outputs.judge && abstained !== (expected.recommendation?.status === 'insufficient')) issues.push('Judge selection must match available evidence.');
+    if (outputs.judge && !abstained && (!eligibleRecommendationIds(expected).includes(outputs.judge.recommendedStrategyId) || judgeComplianceIssues(outputs.judge, expected, outputs.judge.recommendedStrategyId).length)) {
       issues.push('Judge recommendation must respect the hard constraint assessment.');
     }
     if (record.integrityVersion >= 5) {
@@ -666,12 +686,12 @@ export function decisionIntegrityIssues(record, options = {}) {
       for (const scenario of outputs.simulator?.scenarios ?? []) issues.push(...scenarioDetailIssues(scenario, outputs.revision?.strategies ?? [], { historicalLanguage, legacyWording }));
       if (outputs.judge && outputs.analyst) issues.push(...judgeAlternativeScoreIssues(outputs.judge.alternatives, outputs.judge.recommendedStrategyId, outputs.analyst));
     }
-    if (record.integrityVersion >= 6 && outputs.judge && outputs.analyst) {
+    if (record.integrityVersion >= 6 && outputs.judge && !abstained && outputs.analyst) {
       issues.push(...authoritativeJudgeIssues(outputs.judge, expected, outputs.analyst));
     }
     if (record.integrityVersion >= 7) {
       if (expected.scenarioGaps) {
-        if (record.scenarioValidationVersion !== 3) issues.push('Unavailable scenarios require the partial-evidence contract.');
+        if (![3, 4].includes(record.scenarioValidationVersion)) issues.push('Unavailable scenarios require the partial-evidence contract.');
         issues.push(...agentOutputIssues('simulator', outputs.simulator));
       }
       const scenarios = outputs.simulator?.scenarios ?? [];
@@ -679,6 +699,11 @@ export function decisionIntegrityIssues(record, options = {}) {
         issues.push('Simulator scenarios must use optimistic, realistic, pessimistic order.');
       }
       for (const [index, scenario] of scenarios.entries()) {
+        if (record.scenarioValidationVersion !== 4 && scenario.strategyOutcomes.some((row) => row.evidenceGaps)) issues.push('Field gaps require scenario version 4.');
+        if (record.scenarioValidationVersion === 4 && (scenario.outcome !== scenarioOverview(scenario.type, scenario.strategyOutcomes) ||
+            [scenario.assumptions, scenario.consequences, scenario.earlyWarnings].some((items) => items?.length))) {
+          issues.push('Scenario overview must match the validated rows.');
+        }
         issues.push(...scenarioConsistencyIssues(scenario, outputs.revision?.strategies ?? [],
           scenarioComparisonInputs(scenarios.slice(0, index), expected), expected, { historicalLanguage }));
       }

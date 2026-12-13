@@ -39,7 +39,7 @@ export function executionStageStatus(stage, analysisStatus) {
 
 export function executionStageLabel(stage, analysisStatus) {
   if (stage?.status === 'completed' && stage.output?.scenarios?.some((scenario) =>
-    scenario.evidenceStatus === 'unavailable' || scenario.strategyOutcomes?.some((row) => row.evidenceStatus === 'unavailable'))) {
+    scenario.evidenceStatus === 'unavailable' || scenario.strategyOutcomes?.some((row) => row.evidenceGaps?.length || row.evidenceStatus === 'unavailable'))) {
     return 'Completed with partial scenario evidence';
   }
   switch (executionStageStatus(stage, analysisStatus)) {
@@ -57,6 +57,7 @@ export function confidencePercent(record, score) {
 }
 
 export function strategyName(record, id) {
+  if (!id && record?.assessment?.recommendation?.status === 'insufficient') return 'No strategy selected';
   const strategy = record?.report?.revisedStrategies?.find((item) => item.id === id) ??
     record?.report?.originalStrategies?.find((item) => item.id === id) ??
     record?.stages?.revision?.output?.strategies?.find((item) => item.id === id) ??
@@ -66,6 +67,7 @@ export function strategyName(record, id) {
 
 export function scenarioEvidence(record, outcome) {
   return [
+    ...(outcome?.evidenceGaps ?? []).map((field) => 'Evidence gap · ' + field),
     ...(outcome?.risks ?? []).map((text) => `Risk · ${text}`),
     ...(outcome?.sharedActivities ?? []).map((item) => `Shared activity with ${strategyName(record, item.strategyId)} · ${item.activity}. ${item.relationship}`),
     ...(outcome?.unchangedProjections ?? []).map((item) => `Unchanged ${item.metric.replaceAll('_', ' ')}${item.month ? ` at month ${item.month}` : ''} · ${item.explanation}`),
@@ -73,6 +75,8 @@ export function scenarioEvidence(record, outcome) {
 }
 
 export function scenarioText(item) {
+  if (!item?.outcome && item?.evidenceGaps) return item.evidenceGaps.includes('repeated-outcome')
+    ? 'No distinct outcome established for this scenario.' : 'Outcome unavailable after validation.';
   return item?.evidenceStatus === 'unavailable' ? 'Evidence unavailable after validation.' : item?.outcome;
 }
 
@@ -112,12 +116,12 @@ export function reportMarkdown(record) {
   const bullets = (items) => items?.length ? items.map((item) => `- ${item}`).join('\n') : '- None supplied.';
   const strategyRows = (items) => items.map((item) => `- **${item.id}: ${item.title}** — ${item.description}`).join('\n') || '- None recorded.';
   const scoreRows = analysis.comparativeScores.map((item) => `- **Rank ${item.rank ?? '—'} · ${strategyName(record, item.strategyId)} (${item.strategyId}):** ${item.score}/100`).join('\n') || '- No comparative scores recorded.';
-  const scenarioText = analysis.scenarios.map((scenario) => {
+  const scenarioSections = analysis.scenarios.map((scenario) => {
     const outcomes = scenario.strategyOutcomes?.length
       ? scenario.strategyOutcomes.map((outcome) => outcome.evidenceStatus === 'unavailable'
         ? `- **${strategyName(record, outcome.strategyId)} (${outcome.strategyId}):** Evidence unavailable after validation.`
         : [
-        `- **${strategyName(record, outcome.strategyId)} (${outcome.strategyId}):** ${outcome.outcome}`,
+        `- **${strategyName(record, outcome.strategyId)} (${outcome.strategyId}):** ${scenarioText(outcome)}`,
         `  - Assumptions: ${outcome.assumptions.join('; ')}`,
         `  - Consequences: ${outcome.consequences.join('; ')}`,
         `  - Early warnings: ${outcome.earlyWarnings.join('; ')}`,
@@ -134,7 +138,7 @@ export function reportMarkdown(record) {
   const unlinkedTargets = plan.targets.filter((row) => !plan.actions.some((item) => item.target?.id === row.id));
   const targets = unlinkedTargets.length ? `\n\n### Other requirement checks\n\n${bullets(unlinkedTargets.map((row) => row.text))}` : '';
   const earlyWarnings = plan.earlyWarnings.length ? `\n\n### Model early warnings for the realistic scenario\n\n${bullets(plan.earlyWarnings)}` : '';
-  return safeReportMarkdown(`# ${record.title}\n\n**Decision:** ${record.question}\n\n## User-provided context\n\n${record.context || 'No additional context supplied.'}\n\n**Objectives:** ${record.objectives || 'Not specified.'}\n\n**Constraints:**\n${bullets(record.constraints)}\n\n**Options already considered:**\n${bullets(record.alternatives)}\n\n## ${record.assessment?.scenarioGaps?.length ? 'Partial scenario evidence · ForkCast summary' : 'Executive summary'}\n\n${report.executiveSummary}\n\n## ${readiness}\n\n**${strategy}** — ${report.recommendation}\n\n${assessmentMarkdown(analysis.assessment) || "Decision integrity checks were unrecorded for this run.\n\n"}## Why this path\n\n${bullets(report.reasons)}\n\n## ${confidenceLabel}: ${rating}\n\n${report.confidence.rationale}\n\n## Original strategies\n\n${strategyRows(analysis.originalStrategies)}\n\n## Revised strategies\n\n${strategyRows(analysis.revisedStrategies)}\n\n## Comparative Analyst scores\n\n${scoreRows}\n\n## Analyst score review\n\nTop-scoring IDs: ${analysis.analystScoreReview?.topScoringStrategyIds?.join(', ') || 'Not recorded.'}${overrideLine}\n\n## Agent disagreements\n\n${analysis.agentDisagreements.map((item) => `- **${item.stage} preferred ${item.preferredStrategyIds.join(', ')}:** ${item.resolution}`).join('\n') || '- No disagreements recorded.'}\n\n## Devil’s Advocate challenge decisions\n\n${analysis.challengeResolutions.map((item) => `- **${item.disposition.toUpperCase()} · ${item.challengeId} · ${strategyName(record, item.strategyId)}:** ${item.challenge} — ${item.rationale}`).join('\n') || '- No challenge decisions recorded.'}\n\n## Alternatives considered by the Judge\n\n${report.alternatives.map((item) => `- **${strategyName(record, item.strategyId)}:** ${item.whyNot}`).join('\n') || '- None listed.'}\n\n## Risks\n\n${report.riskAnalysis.map((item) => `- **${item.severity}: ${item.risk}** ${item.mitigation}`).join('\n') || '- None listed.'}\n\n## Possible futures by strategy\n\n${scenarioText || '- No scenarios recorded.'}\n\n**Excluded from simulation:**\n${analysis.excludedStrategies.map((item) => `- **${strategyName(record, item.strategyId)}:** ${item.reason}`).join('\n') || '- No revised strategy was excluded.'}\n\n## Facts, assumptions, and uncertainties\n\n**Model-extracted claims:**\n${bullets(facts)}\n\n**Assumptions:**\n${bullets(report.assumptions)}\n\n**Uncertainties:**\n${bullets(report.uncertainties)}\n\n## Action plan\n\n${actions.join('\n')}${targets}${earlyWarnings}\n\n${researchMarkdown(report.research)}\n\n---\nGenerated by FORKCAST using local Ollama inference. Scenarios are model-generated possibilities.\n`);
+  return safeReportMarkdown(`# ${record.title}\n\n**Decision:** ${record.question}\n\n## User-provided context\n\n${record.context || 'No additional context supplied.'}\n\n**Objectives:** ${record.objectives || 'Not specified.'}\n\n**Constraints:**\n${bullets(record.constraints)}\n\n**Options already considered:**\n${bullets(record.alternatives)}\n\n## ${record.assessment?.scenarioGaps?.length ? 'Partial scenario evidence · ForkCast summary' : 'Executive summary'}\n\n${report.executiveSummary}\n\n## ${readiness}\n\n**${strategy}** — ${report.recommendation}\n\n${assessmentMarkdown(analysis.assessment) || "Decision integrity checks were unrecorded for this run.\n\n"}## Why this path\n\n${bullets(report.reasons)}\n\n## ${confidenceLabel}: ${rating}\n\n${report.confidence.rationale}\n\n## Original strategies\n\n${strategyRows(analysis.originalStrategies)}\n\n## Revised strategies\n\n${strategyRows(analysis.revisedStrategies)}\n\n## Comparative Analyst scores\n\n${scoreRows}\n\n## Analyst score review\n\nTop-scoring IDs: ${analysis.analystScoreReview?.topScoringStrategyIds?.join(', ') || 'Not recorded.'}${overrideLine}\n\n## Agent disagreements\n\n${analysis.agentDisagreements.map((item) => `- **${item.stage} preferred ${item.preferredStrategyIds.join(', ')}:** ${item.resolution}`).join('\n') || '- No disagreements recorded.'}\n\n## Devil’s Advocate challenge decisions\n\n${analysis.challengeResolutions.map((item) => `- **${item.disposition.toUpperCase()} · ${item.challengeId} · ${strategyName(record, item.strategyId)}:** ${item.challenge} — ${item.rationale}`).join('\n') || '- No challenge decisions recorded.'}\n\n## Alternatives considered by the Judge\n\n${report.alternatives.map((item) => `- **${strategyName(record, item.strategyId)}:** ${item.whyNot}`).join('\n') || '- None listed.'}\n\n## Risks\n\n${report.riskAnalysis.map((item) => `- **${item.severity}: ${item.risk}** ${item.mitigation}`).join('\n') || '- None listed.'}\n\n## Possible futures by strategy\n\n${scenarioSections || '- No scenarios recorded.'}\n\n**Excluded from simulation:**\n${analysis.excludedStrategies.map((item) => `- **${strategyName(record, item.strategyId)}:** ${item.reason}`).join('\n') || '- No revised strategy was excluded.'}\n\n## Facts, assumptions, and uncertainties\n\n**Model-extracted claims:**\n${bullets(facts)}\n\n**Assumptions:**\n${bullets(report.assumptions)}\n\n**Uncertainties:**\n${bullets(report.uncertainties)}\n\n## Action plan\n\n${actions.join('\n')}${targets}${earlyWarnings}\n\n${researchMarkdown(report.research)}\n\n---\nGenerated by FORKCAST using local Ollama inference. Scenarios are model-generated possibilities.\n`);
 }
 
 export function downloadReport(record) {

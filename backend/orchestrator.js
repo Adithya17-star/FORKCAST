@@ -14,11 +14,11 @@ import {
 } from './agents/schemas.js';
 import { agentOutputIssues, authoritativeJudgeIssues, decisionIntegrityIssues, judgeAlternativeScoreIssues, judgeRecommendationIssues, judgeScheduleIssues, rankAnalystEvaluations, scenarioDetailDiagnostics, schemaOutputIssues, workflowOutputIssues } from './validation.js';
 import { OllamaError } from './ollama.js';
-import { eligibleRecommendationIds, evaluateDecision, judgeComplianceIssues, partialJudgeSummary } from './decision-integrity.js';
+import { eligibleRecommendationIds, evaluateDecision, judgeComplianceIssues, partialJudgeSummary, insufficientJudge } from './decision-integrity.js';
 import { judgeActionIssues, judgeRequirementNarrativeIssues, judgeRequirementTargets, requirementVerificationAction } from './judge-requirements.js';
 import { narrativeMeasurements, reconcileProjections } from './projection-evidence.js';
 import { cashFlowPrompt, cashMovements, hasCashFlowScope } from './cash-flow.js';
-import { completeDisagreement, scenarioActivityCatalog, scenarioComparisonInputs, scenarioConsistencyDiagnostics, scenarioStrategyRepairs, scenarioValidationVersion } from './scenario-consistency.js';
+import { completeDisagreement, scenarioActivityCatalog, scenarioComparisonInputs, scenarioConsistencyDiagnostics, scenarioStrategyRepairs, scenarioValidationVersion, scenarioOverview, omitEvidence } from './scenario-consistency.js';
 
 const sequence = ['strategist', 'analyst', 'devilsAdvocate', 'revision', 'simulator', 'judge'];
 const stageLabel = { strategist: 'Strategist builds options', analyst: 'Analyst compares options', devilsAdvocate: "Devil's Advocate stress-tests options", revision: 'Strategist revises the recommendation', simulator: 'Simulator explores three futures', judge: 'Orchestrator synthesizes the report' };
@@ -217,12 +217,19 @@ function simulatorClassificationIssues(output, schema, strategyIds) {
 const inadequateOutcome = /^output(?:\.strategyOutcomes\[(\d+)\])?\.outcome (?:is required|must not be empty|is unresolved placeholder text; provide decision-specific content\.)$/;
 const narrativeCodes = new Set(['outcome-detail', 'missing-detail', 'repeated-outcome', 'foreign-activity', 'shared-activity']);
 
-function unavailableNarratives(scenario, diagnostics) {
-  const missing = new Set(diagnostics.map(({ strategyId }) => strategyId));
-  const overview = missing.has(undefined) ? { type: scenario.type, evidenceStatus: 'unavailable' } : scenario;
-  const strategyOutcomes = scenario.strategyOutcomes.map((row) =>
-    missing.has(row.strategyId) ? { strategyId: row.strategyId, evidenceStatus: 'unavailable' } : row);
-  return { ...overview, strategyOutcomes };
+function assembleOverview(type, strategyOutcomes) {
+  return { type, outcome: scenarioOverview(type, strategyOutcomes), assumptions: [], consequences: [], earlyWarnings: [], strategyOutcomes };
+}
+
+function scenarioRows(value, type) {
+  if (!Array.isArray(value?.strategyOutcomes) || (value.type !== undefined && value.type !== type) ||
+      Object.keys(value).some((key) => !['type', 'outcome', 'assumptions', 'consequences', 'earlyWarnings', 'strategyOutcomes'].includes(key))) return value;
+  const rows = value.strategyOutcomes.map((row) => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
+    // Missing lists contain no claims. Detail diagnostics still require an explicit unknown or a valid repair.
+    return { assumptions: [], earlyWarnings: [], risks: [], consequences: [], ...row };
+  });
+  return assembleOverview(type, rows);
 }
 
 function simulatorScenarioIssues(output, schema, viableIds, expectedType) {
@@ -616,7 +623,7 @@ export function normalizeJudgeScoreReview(output, analyst) {
 }
 
 function outputIssues(stage, output, previous) {
-  if (stage === 'judge') {
+  if (stage === 'judge' && output?.recommendedStrategyId !== undefined) {
     const recommendationIssues = judgeRecommendationIssues(output, { revision: previous.revision, analyst: previous.analyst });
     if (recommendationIssues.length) return recommendationIssues;
   }
@@ -900,14 +907,14 @@ function buildReport(outputs, tracking, research = unavailableResearch()) {
   const challengeById = new Map(outputs.devilsAdvocate.challenges.map((item) => [item.challengeId, item]));
   return {
     ...outputs.judge,
-    analystScoreReview: {
+    ...(selectedStrategyId ? { analystScoreReview: {
       ...outputs.judge.analystScoreReview,
       topScoringStrategyIds,
       selectedStrategyId,
       selectedScore,
       overrideReason: outputs.judge.analystScoreReview.overrideReason ?? '',
       ranking,
-    },
+    } } : {}),
     originalStrategies: structuredClone(outputs.strategist.strategies),
     revisedStrategies: structuredClone(outputs.revision.strategies),
     comparativeScores: ranking,
@@ -1483,7 +1490,7 @@ export class DecisionOrchestrator {
       this.inferUncachedComponent(job, stage, component, prompt, schema, budget, inferenceBase, validate, validateAfterRepair, fallback));
   }
 
-  async recoverScenarioStrategies(job, component, original, repairs, overviewIssues, inferenceBase, call, componentLabel, scenarioSchema) {
+  async recoverScenarioStrategies(job, component, original, repairs, inferenceBase, call, componentLabel, scenarioSchema) {
     const { scenarioDiagnostics, scenarioRepairContext, signal, runId } = inferenceBase;
     const originalFingerprint = checkpointFingerprint(original);
     const checkpointSlots = [];
@@ -1491,9 +1498,10 @@ export class DecisionOrchestrator {
       ...scenario,
       strategyOutcomes: scenario.strategyOutcomes.map((outcome) => outcome.strategyId === strategyId ? row : outcome),
     });
-    const plannedRows = new Map(repairs.map(({ strategyId, retained }) => [strategyId, retained]));
+    const plannedRows = new Map(repairs.map(({ strategyId, retained, fields }) =>
+      [strategyId, fields.length ? omitEvidence(retained, fields) : retained]));
     const base = {
-      ...(overviewIssues.length ? { type: original.type, evidenceStatus: 'unavailable' } : original),
+      ...original,
       strategyOutcomes: original.strategyOutcomes.map((row) => plannedRows.get(row.strategyId) ?? row),
     };
     let assembled = base;
@@ -1537,10 +1545,10 @@ export class DecisionOrchestrator {
         }, `${component}-strategy-row-${strategyId}`, prompt, schema, budget,
         (value) => validatePatch(value).map(({ message }) => message),
         () => call(prompt, `simulator-${component}-strategy-row-${index + 1}-semantic-repair`, schema, budget));
-        const diagnostics = validatePatch(patch).filter(({ code }) => code !== 'unsupported-ranking');
-        if (diagnostics.length && diagnostics.every(({ code }) => narrativeCodes.has(code))) {
+        const diagnostics = validatePatch(patch);
+        if (diagnostics.length && diagnostics.every(({ code }) => narrativeCodes.has(code) || code === 'measurement' || code === 'unsupported-ranking')) {
           job.trace?.validation('semantic-repair', diagnostics);
-          assembled = replace(assembled, strategyId, { strategyId, evidenceStatus: 'unavailable' });
+          assembled = replace(assembled, strategyId, omitEvidence(retained, fields));
           continue;
         }
         if (diagnostics.length) fail(diagnostics.map(({ message }) => message), diagnostics);
@@ -1548,12 +1556,13 @@ export class DecisionOrchestrator {
       }
       // A row checkpoint cannot attest to the final comparison. Check the
       // scenario envelope, coverage and all cross-row relationships together.
+      assembled = assembleOverview(component, assembled.strategyOutcomes);
       const diagnostics = scenarioDiagnostics(assembled, true);
       if (diagnostics.length) {
         if (checkpointSlots.length) await this.checkpoints.discard(checkpointSlots);
         fail(diagnostics.map(({ message }) => message), diagnostics);
       }
-      if (assembled.evidenceStatus || assembled.strategyOutcomes.some((row) => row.evidenceStatus)) {
+      if (assembled.evidenceStatus || assembled.strategyOutcomes.some((row) => row.evidenceStatus || row.evidenceGaps)) {
         job.trace?.repair('strategy-rows', 'partial');
       }
       return assembled;
@@ -1618,7 +1627,9 @@ export class DecisionOrchestrator {
         estimatedPromptTokens: Math.ceil(prompt.length / 4), numPredict: budget,
       }));
     } catch { /* Prompt-size diagnostics must never interrupt inference. */ }
-    let output = await call(prompt, `${componentPhase}-initial`);
+    const providerSchema = inferenceBase.rowSchema ?? schema;
+    const normalize = (value) => inferenceBase.rowSchema ? scenarioRows(value, component) : value;
+    let output = normalize(await call(prompt, `${componentPhase}-initial`, providerSchema));
     if (inferenceBase.signal?.aborted) throw abortError();
     const scenarioDiagnostics = inferenceBase.scenarioDiagnostics;
     const initialDiagnostics = scenarioDiagnostics?.(output);
@@ -1628,13 +1639,7 @@ export class DecisionOrchestrator {
         ['outcome-detail', 'repeated-outcome'].includes(initialDiagnostics[0].code);
       const rowIssues = initialDiagnostics?.filter(({ strategyId }) => strategyId);
       const overviewIssues = initialDiagnostics?.filter(({ strategyId }) => !strategyId);
-      // An isolated financial mismatch can require a corrected ledger. Never
-      // ask a prose-only patch to substantiate or rewrite those numbers.
-      const ledgerRepair = initialDiagnostics?.every(({ code }) => code === 'measurement') &&
-        rowIssues.some(({ finding }) => finding !== 'target_as_projection') &&
-        new Set(rowIssues.map(({ strategyId }) => strategyId)).size === 1;
-      const strategyRepairs = job.record.integrityVersion >= 7 && rowIssues?.length && !ledgerRepair &&
-        overviewIssues.every(({ code, path }) => path === 'output.outcome' && narrativeCodes.has(code))
+      const strategyRepairs = inferenceBase.rowSchema && rowIssues?.length && !overviewIssues.length
         ? scenarioStrategyRepairs(output, schema, rowIssues) : null;
       const repair = repairOutcome ? 'outcome-only' : strategyRepairs ? 'strategy-rows' : 'full-response';
       job.trace?.repair(repair);
@@ -1646,7 +1651,7 @@ export class DecisionOrchestrator {
         repairAttempt: true, validationErrors: issues.slice(0, 8),
       });
       if (strategyRepairs) {
-        return this.recoverScenarioStrategies(job, component, output, strategyRepairs, overviewIssues, inferenceBase, call, componentLabel, schema);
+        return this.recoverScenarioStrategies(job, component, output, strategyRepairs, inferenceBase, call, componentLabel, schema);
       }
       const repairPrompt = repairOutcome
         ? simulatorPrompt('Simulator · Scenario Outcome Repair',
@@ -1659,7 +1664,7 @@ export class DecisionOrchestrator {
         : stage === 'devilsAdvocate'
         ? `${prompt}\n\nDevil's Advocate ${component} semantic repair: the previous component failed validation. Correct the exact paths below using only this component's supplied evidence. Preserve valid sibling fields from the projection, but do not reproduce any omitted invalid value. Return a complete corrected JSON object for this component, matching the same attached schema exactly. Do not add defaults, nulls, unknown fields, unsupported facts, or fields belonging to other components.\nValidation paths and expected values:\n${issues.map((issue) => `- ${repairIssueDescription(issue, schema) ?? issue}`).join('\n')}\nPrevious valid response projection (prompt context only; omitted invalid values must not be restored):\n${previousResponseForRepair(stage, output, schema, issues)}`
         : `${prompt}\n\nSemantic repair for ${stage} component ${component}: the previous component object failed these checks:\n${issues.map((issue) => `- ${issue}`).join('\n')}\nReturn a complete corrected JSON object for this component. Correct every listed issue using the supplied evidence, preserve all valid content, and follow the exact schema attached to this request. Do not add defaults, nulls, unknown fields, unsupported facts, or fields belonging to other components.`;
-      const repairSchema = repairOutcome ? simulatorOutcomeRepairSchema() : schema;
+      const repairSchema = repairOutcome ? simulatorOutcomeRepairSchema() : providerSchema;
       const repaired = await call(repairPrompt, `${componentPhase}-semantic-repair`, repairSchema, repairOutcome ? 160 : budget);
       if (inferenceBase.signal?.aborted) throw abortError();
       let invalidRepairShape = false;
@@ -1671,23 +1676,29 @@ export class DecisionOrchestrator {
           issues = validate(output);
         }
       } else {
-        output = repaired;
+        output = normalize(repaired);
         issues = scenarioDiagnostics ? validate(output) : validateAfterRepair(output);
       }
       if (scenarioDiagnostics && issues.length) {
         const diagnostics = invalidRepairShape ? issues.map((message) => inadequateOutcome.test(message)
           ? { code: 'outcome-detail', path: 'output.outcome' } : { code: 'structure' }) : scenarioDiagnostics(output);
         job.trace?.validation?.('semantic-repair', diagnostics);
-        if (job.record.integrityVersion >= 7 && diagnostics.length && diagnostics.every(({ code }) => narrativeCodes.has(code))) {
-          const partial = unavailableNarratives(output, diagnostics);
-          if (!scenarioDiagnostics(partial, true).length) {
-            job.trace?.repair(repair, 'partial');
-            return partial;
+        // A structural retry spends the recovery budget. Isolate residual row defects without further inference.
+        if (inferenceBase.rowSchema && diagnostics.length) {
+          const plans = scenarioStrategyRepairs(output, schema, diagnostics);
+          if (plans) {
+            const rows = new Map(plans.map(({ strategyId, retained, fields }) =>
+              [strategyId, fields.length ? omitEvidence(retained, fields) : retained]));
+            const partial = assembleOverview(component, output.strategyOutcomes.map((row) => rows.get(row.strategyId) ?? row));
+            if (!scenarioDiagnostics(partial, true).length) {
+              job.trace?.repair(repair, 'partial');
+              return partial;
+            }
           }
         }
         // Strategy estimates with conflicting evidence remain unverified in the
         // assessment. A full repair still has to fix every other scenario issue.
-        if (repair === 'full-response' && diagnostics.length &&
+        if (!inferenceBase.rowSchema && repair === 'full-response' && diagnostics.length &&
             diagnostics.every(({ code, strategyId }) => code === 'measurement' && strategyId)) {
           job.trace?.repair(repair, 'fallback-used');
           return output;
@@ -1858,9 +1869,21 @@ export class DecisionOrchestrator {
       if (consistent) itemSchema.required.push('risks');
       else for (const key of ['risks', 'sharedActivities', 'unchangedProjections']) delete itemSchema.properties[key];
       const previousScenarios = consistent ? scenarioComparisonInputs(scenarioOutputs, assessment) : [];
+      const rowSchema = consistent ? {
+        type: 'object', properties: { type: schema.properties.type, strategyOutcomes: schema.properties.strategyOutcomes },
+        required: ['type', 'strategyOutcomes'], additionalProperties: false,
+      } : undefined;
       const assembledSchema = assembledScenarioSchema(schema);
+      // Diagnose absent details per row while keeping the provider and final contracts strict.
+      const diagnosticSchema = structuredClone(schema);
+      if (consistent) for (const key of ['assumptions', 'earlyWarnings', 'risks']) {
+        diagnosticSchema.properties.strategyOutcomes.items.properties[key].minItems = 0;
+      }
       const scenarioDiagnostics = (value, assembled = false) => {
-        const issues = simulatorScenarioIssues(value, assembled ? assembledSchema : schema, classification.viableStrategyIds, type);
+        if (consistent && !assembled && Array.isArray(value?.strategyOutcomes) && value.strategyOutcomes.some((row) => row?.evidenceGaps || row?.evidenceStatus)) {
+          return [{ code: 'structure', message: 'Only the application may assign evidence gaps.' }];
+        }
+        const issues = simulatorScenarioIssues(value, assembled ? assembledSchema : diagnosticSchema, classification.viableStrategyIds, type);
         if (issues.some((message) => !inadequateOutcome.test(message))) return issues.map((message) => ({ code: 'structure', message }));
         const structural = issues.map((message) => {
           const index = message.match(inadequateOutcome)[1];
@@ -1873,9 +1896,14 @@ export class DecisionOrchestrator {
         const measurements = simulatorMeasurementIssues(value, consistent);
         return [...structural, ...details.filter(({ path }) => !structural.some((issue) => issue.path === path)), ...consistency, ...measurements];
       };
-      const validate = (value) => scenarioDiagnostics(value).map(({ message }) => message);
+      const validate = (value) => {
+        const issues = scenarioDiagnostics(value).map(({ message }) => message);
+        if (consistent && !issues.length && (value.outcome !== scenarioOverview(type, value.strategyOutcomes) ||
+            value.assumptions.length || value.consequences.length || value.earlyWarnings.length)) issues.push('Unexpected scenario overview.');
+        return issues;
+      };
       const scenarioPrompt = simulatorPrompt(`Simulator · ${type[0].toUpperCase()}${type.slice(1)} Scenario`,
-        `Generate only the ${type} scenario. Give a brief overview. Leave overview lists empty. For each supplied strategy ID, describe one plausible event and its effect using that strategy's own activities. Example form: "Customers renew, so the pilot expands." Use one short sentence for outcome. ${refined ? 'Give one assumption and one observable early warning per strategy. Where details lack evidence, say "unknown". Keep prose qualitative.' : 'Use short lists and omit unsupported details.'}${projectionCount ? ` Optional projections (up to ${projectionCount} per strategy) need a specific basis, metric, value, unit and applicable month. Explain changes from comparable revised estimates with numeric delta. Omit unsupported amounts and targets.` : ''}`, {
+        `Generate only the ${type} scenario. ${consistent ? 'Return type and strategyOutcomes only. ForkCast assembles the overview.' : 'Include a qualitative overview.'} Keep all forecasts in structured estimates and omit amounts in prose. For each supplied strategy ID, describe one plausible event and its effect using that strategy's own activities. Example form: "Customers renew, so the pilot expands." Use one short sentence for outcome. ${refined ? 'Give one assumption and one observable early warning per strategy. Where details lack evidence, say "unknown". Keep prose qualitative.' : 'Use short lists and omit unsupported details.'}${projectionCount ? ` Optional projections (up to ${projectionCount} per strategy) need a specific basis, metric, value, unit and applicable month. Explain changes from comparable revised estimates with numeric delta. Omit unsupported amounts and targets.` : ''}`, {
           decision: clip(context.decision, 1600),
           objectives: revised.objectives,
           constraints: snippets(context.constraints, 4, 100),
@@ -1890,12 +1918,12 @@ export class DecisionOrchestrator {
           })),
         }, settings.style);
       const scenarioRules = consistent
-        ? ' Include one risk per strategy or say "unknown". Use sharedActivities to explain any borrowed activity. Describe a different outcome from earlier scenarios. Repeated projections require unchangedProjections with the same metric, unit and month, a stable driver and zero-based assumptionIndex. Never invent cash movements.'
+        ? ' Include one risk per strategy or say "unknown". Use sharedActivities to explain any borrowed activity. Do not invent differences from earlier scenarios. Say unknown when evidence is missing. Repeated projections require unchangedProjections with the same metric, unit and month, a stable driver and zero-based assumptionIndex. Never invent cash movements.'
         : '';
       const scenario = await this.inferComponent(job, 'simulator', type, `${scenarioPrompt}${cashFlow ? `\n\n${cashFlowPrompt}` : ''}${scenarioRules}`, schema,
         simulatorScenarioBudget(settings.style, viableStrategies.length, projectionCount) + (cashFlow ? viableStrategies.length * 160 : 0),
         { ...inferenceBase, checkpointDependencies: [scenarioValidationVersion, classification, ...(consistent ? [previousScenarios] : [])],
-          previousScenarios, scenarioDiagnostics,
+          previousScenarios, scenarioDiagnostics, rowSchema,
           scenarioRepairContext: (strategyId) => ({
             strategy: viableStrategies.find(({ id }) => id === strategyId),
             activityCatalog: scenarioActivityCatalog(viableStrategies),
@@ -1910,6 +1938,7 @@ export class DecisionOrchestrator {
   }
 
   async generateJudge(job, context, outputs, settings, inferenceBase) {
+    if (job.record.assessment?.recommendation?.status === 'insufficient') return structuredClone(insufficientJudge);
     const revisedIds = outputs.revision.strategies.map((item) => item.id);
     const assessment = job.record.assessment;
     const authoritative = job.record.integrityVersion >= 6;
@@ -2277,7 +2306,7 @@ export class DecisionOrchestrator {
         if (issues.length) throw new OllamaError(`${agent.name} could not produce a valid structured response. ${issues.slice(0, 4).join('; ')}`, 'AGENT_VALIDATION', 502);
         job.trace?.finishComponent();
         if (controller.signal.aborted || this.jobs.get(job.id) !== job) throw abortError();
-        if (stage === 'judge' && output.riskAnalysis.length === 0 && outputs.devilsAdvocate.challenges.length) {
+        if (stage === 'judge' && output.recommendedStrategyId && output.riskAnalysis.length === 0 && outputs.devilsAdvocate.challenges.length) {
           output = {
             ...output,
             riskAnalysis: outputs.devilsAdvocate.challenges.slice(0, 3).map((challenge) => ({

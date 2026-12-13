@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { completeDisagreement, scenarioActivityCatalog, scenarioComparisonInputs, scenarioConsistencyIssues } from '../backend/scenario-consistency.js';
+import { simulatorScenarioSchemaForType } from '../backend/agents/schemas.js';
+import { scenarioConsistencyDiagnostics, scenarioStrategyRepairs, completeDisagreement, scenarioActivityCatalog, scenarioComparisonInputs, scenarioConsistencyIssues } from '../backend/scenario-consistency.js';
 import { judgeComplianceIssues } from '../backend/decision-integrity.js';
 
 const strategies = [
@@ -43,6 +44,18 @@ test('identical values require an evidenced unchanged driver while qualitative c
   assert.ok(scenarioConsistencyIssues(realistic, strategies, prior, {}).some((issue) => issue.includes('unchangedProjections')));
   realistic.strategyOutcomes[0].outcome = optimistic.strategyOutcomes[0].outcome;
   assert.ok(scenarioConsistencyIssues(realistic, strategies, prior, {}).some((issue) => issue.includes('consequence distinct')));
+});
+
+test('unexplained repeated estimates are isolated without requesting a new driver or dropping unrelated evidence', () => {
+  const prior = scenarioComparisonInputs([scenario('optimistic', item('Clients renew.'))], {});
+  const delivery = { metric: 'delivery', unit: 'days', month: 1, value: 7, basis: 'Assumes seven working days for delivery.' };
+  const current = scenario('realistic', item('Renewals slow.', { projections: [projection, delivery] }));
+  const issues = scenarioConsistencyDiagnostics(current, strategies, prior, {});
+  const schema = simulatorScenarioSchemaForType(['product', 'services'], 'realistic');
+  const [plan] = scenarioStrategyRepairs(current, schema, issues);
+  assert.deepEqual(plan.fields, []);
+  assert.deepEqual(plan.retained.evidenceGaps, ['measurement']);
+  assert.deepEqual(plan.retained.projections, [delivery]);
 });
 
 test('consulting services stay in scope for a documented hybrid and foreign references stay guarded', () => {

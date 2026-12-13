@@ -93,3 +93,26 @@ The command pins `qwen3:4b`, model ID prefix `359d7dd4bcda`, Balanced and 450 se
 Read the final JSON for measured dispatch counts, per-request duration, provider token counts and stops, validation paths, categories, route, missing rows and check statuses. Exit 0 means the optimistic component validated, exit 2 identifies partial evidence or an unverified measurement fallback, and exit 1 indicates failure. A validated scenario can still have unknown or violated requirements. A partial result requires review of the missing evidence.
 
 Live inference was deliberately deferred. Release readiness still requires the real optimistic smoke result and a separate authorized end-to-end local run, including Judge, report usefulness, any evidence gaps and actual CPU time. Small-model language coverage, context headroom on longer inputs and the rate of partial results remain uncertain.
+
+## Master 3E — deterministic Simulator assembly
+
+Run 6 reached the full-response branch because mixed recovery required every non-row diagnostic to be a narrative error on output.outcome. The measurement diagnostic on output.consequences defeated that guard. The remaining mixed diagnostics after regeneration met neither fallback. The original rejected bodies were not retained.
+
+For new V7 scenarios the provider supplies type and strategyOutcomes. ForkCast checks identity and exact coverage, discards redundant overview prose, and counts available row outcomes. Field gaps preserve unrelated evidence. Conflicting values, unsupported estimates and unexplained repeats cannot establish compliance. A disputed reserve suppresses cash reconstruction for that row. Each affected strategy can receive one focused qualitative patch. Repeated outcomes are withheld without requesting artificial differences. Ambiguous structures get one complete retry with no further model repairs. Invalid identity, malformed structure or unresolved final consistency errors fail closed. Transport failures remain failures.
+
+Scenario validation version 4 participates in scenario and focused patch fingerprints. The classification contract remains unchanged. Complete scenario hits require revalidation. Partial scenarios are persisted with the completed stage, not reused as complete component hits. Earlier reports stay on their saved contract. The API section on contract 4 describes conditional reports and abstention.
+
+Sanitized Run 6 regression uses shuffled IDs, a repeated overview and three repeated outcomes, foreign assumptions, two conflicting projection sets, unrelated supported estimates and an unsupported overview amount. It requires one initial pessimistic call and one focused assumptions patch, with no full regeneration. Automated smoke coverage uses a mock provider. No live inference was authorized.
+
+### Isolated verification after approval
+
+Run from the repository root in PowerShell with the local model available.
+
+```powershell
+node .\scripts\smoke-simulator.js pessimistic
+node .\scripts\smoke-simulator.js all
+```
+
+Single modes optimistic (default), realistic and pessimistic omit earlier scenarios. Only all exercises ordered cross-scenario comparisons and final assembly. Each run validates the failed V7 record and four saved upstream stages, copies only the compatible classification candidate, and uses temporary telemetry and checkpoints. Judge and live retry are excluded. Inspect JSON for dispatched requests, durations, token counts, routes, gaps and requirement statuses by type and strategy. Exit codes are 0 validated, 2 partial and 1 failed. Unknown or violated checks can coexist with structurally validated results. Model performance and usefulness remain unverified.
+
+Automated verification passed with 230 tests, zero failures and a Vite production build of 45 modules. Live inference remains pending approval.

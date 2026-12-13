@@ -16,7 +16,7 @@ function ScenarioCell({ record, analysis, type, option }) {
   if (!outcome && !checks) return <small>No strategy-linked scenario recorded.</small>;
   if (outcome?.evidenceStatus === 'unavailable') return <p>{scenarioText(outcome)}</p>;
   return <>
-    {outcome?.outcome && <p>{outcome.outcome}</p>}
+    {outcome && <p>{scenarioText(outcome)}</p>}
     {checks && <AssessmentList items={[...checks.checks, ...checks.cashFlows, ...checks.reconciliations, ...checks.evidenceNotes]} />}
     {outcome && <details className="intelligence-details"><summary>Assumptions, risks and warnings</summary>
       <EvidenceList items={[
@@ -69,7 +69,7 @@ export default function DecisionComparison({ record, matrix, adjusted }) {
   return <section aria-labelledby="comparison-title">
     <div className="intelligence-heading"><div><h3 id="comparison-title">Compare strategies</h3>
       <p>Compare recorded evidence and feasibility alongside preference rankings. A violated hard requirement stays violated at every preference rank.</p></div></div>
-    <p className="intelligence-note">Original Judge recommendation · <strong>{recommended ? strategyName(record, recommended) : 'Unrecorded'}</strong>
+    <p className="intelligence-note">Original Judge recommendation · <strong>{record.assessment?.recommendation?.status === 'insufficient' ? 'No strategy selected' : recommended ? strategyName(record, recommended) : 'Unrecorded'}</strong>
       {view?.readiness ? ` · ${view.readiness}` : ' · Readiness unrecorded'}</p>
     {Boolean(view?.baselineChecks.length || view?.unmeasured.length || view?.findings.some(({ decisionWide }) => decisionWide)) && <details className="intelligence-details"><summary>Decision-wide requirements and findings</summary>
       <AssessmentList items={[...view.baselineChecks, ...view.unmeasured, ...view.findings.filter(({ decisionWide }) => decisionWide)]} />

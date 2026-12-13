@@ -180,6 +180,7 @@ export function evaluateDecision(input, outputs = {}) {
   if (refined) for (const scenario of outputs.simulator?.scenarios ?? []) {
     if (scenario.evidenceStatus === 'unavailable') scenarioGaps.push({ type: scenario.type });
     for (const row of scenario.strategyOutcomes ?? []) {
+      if (row.evidenceGaps?.length) scenarioGaps.push({ type: scenario.type, strategyId: row.strategyId, fields: row.evidenceGaps });
       if (row.evidenceStatus === 'unavailable') scenarioGaps.push({ type: scenario.type, strategyId: row.strategyId });
     }
     if (narrativeMeasurements([scenario.outcome, ...(scenario.assumptions ?? []), ...(scenario.consequences ?? []), ...(scenario.earlyWarnings ?? [])], cashFlowIntegrity).length) {
@@ -216,7 +217,7 @@ export function evaluateDecision(input, outputs = {}) {
         : { entries: projections(outcome, narrative, measures.horizon), findings: [] };
       const flag = (code, message) => add('simulator', code, `${scenario.type}: ${message}`, [strategyId]);
       for (const issue of scenarioFindings) flag(issue.code, issue.message);
-      const cashFlows = cashFlowIntegrity
+      const cashFlows = cashFlowIntegrity && !outcome.evidenceGaps?.includes('cash')
         ? reconcileCashFlow({ ...measures, entries: scenarioEstimates, rows: outcome.cashFlows }, flag) : [];
       forecastIssues(scenarioEstimates, strategyRequirements, flag);
       const reconciliations = [];
@@ -237,6 +238,13 @@ export function evaluateDecision(input, outputs = {}) {
           flag('unexplained_scenario_difference', `${metricLabel(estimate.metric)} changes from ${base} to ${estimate.value} ${estimate.unit}${estimate.month ? ` at month ${estimate.month}` : ''} without a matching quantified explanation.`);
           if (refined) estimate.evidence = 'unreconciled';
         }
+      }
+      if (input.scenarioValidationVersion === 4 && (scenarioEstimates.some((entry) => entry.evidence !== 'supported') ||
+          cashFlows.some((flow) => flow.status === 'conflicting')) &&
+          outcome.evidenceStatus !== 'unavailable') {
+        const gap = scenarioGaps.find((item) => item.strategyId === strategyId && item.type === scenario.type);
+        if (!gap) scenarioGaps.push({ strategyId, type: scenario.type, fields: ['measurement'] });
+        else if (!gap.fields.includes('measurement')) gap.fields = [...gap.fields, 'measurement'];
       }
       return {
         type: scenario.type, estimates: scenarioEstimates, reconciliations, ...(cashFlows.length ? { cashFlows } : {}),
@@ -262,6 +270,9 @@ export function evaluateDecision(input, outputs = {}) {
   for (const exclusion of outputs.simulator?.excludedStrategies ?? []) {
     add('simulator', 'unsupported_exclusion', 'An exclusion from scenario coverage has no verified infeasibility evidence.', [exclusion.strategyId]);
   }
+  const insufficient = input.scenarioValidationVersion === 4 && outputs.simulator &&
+    outputs.simulator.scenarios.every((scenario) => scenario.strategyOutcomes.every((row) => !row.outcome)) &&
+    !strategies.some((strategy) => strategy.scenarios.some((scenario) => scenario.estimates.some((entry) => entry.evidence === 'supported')));
   const selected = strategies.find((item) => item.strategyId === outputs.judge?.recommendedStrategyId);
   const blockers = (strategy) => {
     const relevant = findings.filter((item) => !item.strategyIds.length || item.strategyIds.includes(strategy.strategyId));
@@ -288,7 +299,7 @@ export function evaluateDecision(input, outputs = {}) {
     ...(scenarioGaps.length ? { scenarioGaps } : {}),
     ...(refined ? { version: cashFlowIntegrity ? 7 : 5, calculations } : {}),
     criticalUnknowns: outputs.analyst?.keyUnknowns ?? [], noFullyCompliant,
-    recommendation: selected ? { strategyId: selected.strategyId, status: selectionBlockers.length ? 'conditional' : 'ready', blockers: selectionBlockers } : null,
+    recommendation: insufficient ? { status: 'insufficient', blockers: ['Obtain strategy-specific scenario evidence before selecting a strategy.'] } : selected ? { strategyId: selected.strategyId, status: selectionBlockers.length ? 'conditional' : 'ready', blockers: selectionBlockers } : null,
   };
 }
 
@@ -298,9 +309,10 @@ export function partialJudgeSummary(assessment, strategyId, rankings) {
   const selected = rankings.find((item) => item.strategyId === strategyId);
   if (!selected) return null;
   const total = assessment.strategies.length * 3;
-  const missing = assessment.scenarioGaps.filter((gap) => gap.strategyId).length;
+  const missing = assessment.scenarioGaps.filter((gap) => gap.strategyId && (!gap.fields || gap.fields.some((field) => ['outcome', 'repeated-outcome'].includes(field)))).length;
   const coverage = missing ? `Validated strategy outcomes cover ${total - missing} of ${total} scenario comparisons.`
-    : 'All strategy rows passed validation, but at least one scenario overview is unavailable.';
+    : assessment.scenarioGaps.some((gap) => gap.fields) ? 'The scenario comparison contains gaps in the available evidence.'
+      : 'All strategy rows passed validation, but at least one scenario overview is unavailable.';
   return {
     executiveSummary: `${coverage} The Judge selected a provisional strategy for further review.`,
     recommendation: 'Consider this strategy only after verifying the missing scenario evidence and addressing the recorded constraints.',
@@ -311,6 +323,16 @@ export function partialJudgeSummary(assessment, strategyId, rankings) {
     ],
   };
 }
+
+export const insufficientJudge = {
+  executiveSummary: 'Scenario evidence is insufficient to recommend a strategy.',
+  recommendation: 'Defer selection until strategy-specific consequences or supported estimates are available.',
+  confidence: { level: 'unavailable', rationale: 'There is insufficient evidence to compare strategies.' },
+  reasons: ['No distinct strategy outcome or supported scenario estimate was established.'],
+  alternatives: [], riskAnalysis: [], assumptions: [], uncertainties: ['Strategy-specific consequences remain unknown.'],
+  actionPlan: [{ timeframe: 'Before selection', action: 'Gather evidence for each strategy and reassess the scenarios.' }],
+  agentDisagreements: [], requirementTargets: [],
+};
 
 export function eligibleRecommendationIds(assessment) {
   const compliant = assessment.strategies.filter((item) => item.compliance === 'satisfied');
