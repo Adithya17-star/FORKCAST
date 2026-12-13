@@ -2,7 +2,7 @@
 
 **Project:** FORKCAST — Explore Decisions Before You Commit  
 **Repository:** https://github.com/Adithya17-star/FORKCAST  
-**Primary branch:** `master`  
+**Release preparation branch:** `forkcast-v2`
 **Evidence status:** Repository-backed project evidence is documented below. Items that require information only available in the author's Codex account or local machine are explicitly marked for confirmation.
 
 ## 1. Project overview
@@ -81,7 +81,13 @@ The challenge asks participants to follow Understand, Plan, Build, Test, Review,
 
 The repository includes automated tests using Node.js's built-in test runner. The documented test coverage includes validation, persistence and recovery, orchestration, agent handoffs, retries, cancellation, research handling, and API routes.
 
-**Author-reported local verification:** 123 tests passed with 0 failures, and `npm run build` completed successfully after the author pulled the latest project changes. This is reported by the author; it has not been independently executed as part of preparing this document. A separate supplied Codex screenshot records an earlier check of 119/119 tests and a successful production build; the same screenshot says `git diff --check` found trailing whitespace on changed lines and that those lines were being checked before rerunning the check. The screenshot does not show the final rerun result, so no clean `git diff --check` result is claimed.
+**Verified local release checks**
+
+Local release checks passed with 234 tests, zero failures and a successful production build. The npm audit reported zero known vulnerabilities at check time. Headless Chrome loaded the existing report at 1440 × 960 and 390 × 844 and produced an 11-page A4 PDF in memory. All nine comparison rows rendered without detected horizontal overflow. Print used three full-width stacked sections. No model was invoked during release verification.
+
+**Saved live benchmark**
+
+The saved V7 benchmark using local Ollama with `qwen3:4b` completed all six stages across retries. Six of nine strategy outcomes passed validation. Optimistic and pessimistic each had three validated outcomes. The realistic scenario had none. The recommendation remained conditional, both financial checks (cash reserve and monthly revenue) were unknown, and the evidence rating was withheld. This is one observed completion with evidence gaps. It establishes neither financial accuracy nor reliability across models.
 
 **Commands:**
 ```powershell
@@ -89,7 +95,7 @@ npm test
 npm run build
 ```
 
-**Important test boundary:** The automated suite uses a fake inference client. A separate real end-to-end run with the installed Ollama model and optional SearXNG is still needed to validate the author's local runtime environment.
+**Important test boundary:** The automated suite uses a fake inference client. The live benchmark and the automated suite are separate evidence. Optional SearXNG retrieval was not tested in this release pass.
 
 **Repository evidence:**
 - [Automated tests](../tests/)
@@ -127,13 +133,12 @@ Project documentation committed to the repository includes:
 
 ### Stage 7 — Ship
 
-**Current delivery format:** Public GitHub repository with instructions to run the application locally. The project is designed to run on the user's machine with Node.js, npm, and Ollama; it does not depend on a paid hosted inference API.
+**Current delivery format** — Source and a prebuilt local ZIP. The [package guide](../RELEASE.md) covers installation without development dependencies. Neither local decisions nor private reports are included.
 
 **Local setup (Windows PowerShell):**
 ```powershell
-npm install
+npm ci
 ollama pull qwen3:4b
-Copy-Item .env.example .env
 npm run dev
 ```
 
@@ -159,7 +164,7 @@ npm start
 
 **Repository evidence:** [package.json](../package.json)
 
-**Automation boundary:** This pack does not claim a configured GitHub Actions workflow, scheduled Codex task, or automated deployment. Those should be listed only if subsequently implemented and verified.
+The [GitHub Actions workflow](../.github/workflows/ci.yml) uses read-only repository permissions to install from the lockfile, run tests and build the production client. It runs on pushes, pull requests and manual dispatch. Hosted execution awaits publication. Deployment remains manual.
 
 ## 3. Models and AI services used
 
@@ -199,7 +204,7 @@ Use a non-sensitive demonstration decision. Do not include API keys, credentials
 - Project start date: confirm it is within the challenge window.
 - Project title: FORKCAST — Explore Decisions Before You Commit.
 - Repository URL: https://github.com/Adithya17-star/FORKCAST
-- Evidence pack URL: https://github.com/Adithya17-star/FORKCAST/blob/master/docs/CODEX_EVIDENCE_PACK.md
+- Evidence pack URL after branch publication: https://github.com/Adithya17-star/FORKCAST/blob/forkcast-v2/docs/CODEX_EVIDENCE_PACK.md
 - Live project URL / runnable release: use the public repository and its README setup instructions as the current runnable local delivery reference, unless a hosted deployment or release is created before submission.
 - Codex model / effort: screenshot shows “6 Luna” with “High” selected; use that exact visible wording if the form asks.
 

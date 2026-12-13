@@ -54,6 +54,7 @@ export default function DecisionIntelligence({ record, onReport, onEvidence }) {
       <div className="intelligence-heading"><div><h3 id="explore-title">Start with the saved decision</h3>
         <p>Original Judge recommendation · <strong>{record.assessment?.recommendation?.status === 'insufficient' ? 'No strategy selected' : evidence.recommendedId ? strategyName(record, evidence.recommendedId) : 'Unrecorded'}</strong></p></div></div>
       {record.assessment?.recommendation?.status === 'conditional' && <p>Conditional recommendation</p>}
+      {record.report?.recommendation && <p>{record.report.recommendation}</p>}
       {recommended && <p data-status={recommended.feasibility}>{feasibilityText[recommended.feasibility]}</p>}
       <div className="intelligence-overview-links">{sections.slice(1).map(([key, name, description]) =>
         <button className="button button-outline" key={key} onClick={() => setPanel(key)}><b>{name}</b><span>{description}</span></button>)}</div>

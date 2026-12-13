@@ -29,7 +29,7 @@ The user describes a decision, objectives, context, constraints, and alternative
 3. **Devil's Advocate** challenges weaknesses and failure conditions.
 4. **Strategist Revision** updates the original approaches in response to those challenges.
 5. **Simulator** classifies viable approaches and explores optimistic, realistic, and pessimistic outcomes for each.
-6. **Judge / Orchestrator** weighs the complete record and produces a final recommendation with trade-offs, disagreements, risks, uncertainties, and next actions.
+6. **Judge / Orchestrator** weighs available evidence and can defer selection or issue a conditional recommendation with trade-offs, disagreements, risks, uncertainties, and next actions.
 
 FORKCAST preserves the stages and their outputs, validates structured responses and cross-stage references, and records how challenges were resolved. This makes the result more inspectable than a one-shot AI answer.
 
@@ -62,12 +62,11 @@ FORKCAST is a decision-support tool, not a substitute for expert advice. Model-g
 
 ## Run locally
 
-Requirements: Node.js 20+, npm, and Ollama with `qwen3:4b` installed.
+Requirements: Node.js 22+, npm, and Ollama with `qwen3:4b` installed.
 
 ```powershell
-npm install
+npm ci
 ollama pull qwen3:4b
-Copy-Item .env.example .env
 npm run dev
 ```
 
@@ -82,7 +81,13 @@ npm test
 npm run build
 ```
 
-The author reports that, after pulling the latest project changes, **123 tests passed with 0 failures** and `npm run build` completed successfully. These results are author-reported and were not independently executed while preparing this submission pack. Because the subsequent repository changes in this submission-preparation pass are documentation-only, no new application-code verification is claimed here.
+## Verified release evidence
+
+The saved V7 benchmark using local Ollama with `qwen3:4b` completed all six stages across retries. Six of nine strategy outcomes passed validation. Optimistic and pessimistic each had three validated outcomes. The realistic scenario had none. The recommendation remained conditional, both financial checks (cash reserve and monthly revenue) were unknown, and the evidence rating was withheld. This is one observed completion with evidence gaps. It establishes neither financial accuracy nor reliability across models.
+
+Local release checks passed with 234 tests, zero failures and a successful production build. The npm audit reported zero known vulnerabilities at check time. Headless Chrome loaded the existing report at 1440 × 960 and 390 × 844 and produced an 11-page A4 PDF in memory. All nine comparison rows rendered without detected horizontal overflow. Print used three full-width stacked sections. No model was invoked during release verification.
+
+The [prebuilt package guide](RELEASE.md) covers production installation and startup. The package excludes personal records and exported reports. [GitHub Actions](.github/workflows/ci.yml) is configured for tests and builds. A remote workflow result is pending.
 
 ## Demo video plan (about 2 minutes 30 seconds)
 

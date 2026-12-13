@@ -19,9 +19,19 @@ Unlike a one-shot chat response, FORKCAST preserves each stage, validates struct
 - **Local-first inference and storage:** runs models through Ollama and stores decision history on the user's device.
 - **Live workflow:** streams stage progress, supports cancellation and failed-stage retry, and allows reports to be exported as Markdown or printed to PDF.
 
+## Release verification
+
+The saved V7 benchmark using local Ollama with `qwen3:4b` completed all six stages across retries. Six of nine strategy outcomes passed validation. Optimistic and pessimistic each had three validated outcomes. The realistic scenario had none. The recommendation remained conditional, both financial checks (cash reserve and monthly revenue) were unknown, and the evidence rating was withheld. This is one observed completion with evidence gaps. It establishes neither financial accuracy nor reliability across models.
+
+Local release checks passed with 234 tests, zero failures and a successful production build. The npm audit reported zero known vulnerabilities at check time. Headless Chrome loaded the existing report at 1440 × 960 and 390 × 844 and produced an 11-page A4 PDF in memory. All nine comparison rows rendered without detected horizontal overflow. Print used three full-width stacked sections. No model was invoked during release verification.
+
+## Run the prebuilt package
+
+Extract `FORKCAST-V2-local.zip` to a new directory and follow [RELEASE.md](RELEASE.md). Run `npm ci --omit=dev` and `npm start` from the extracted directory. The client is already built. Ollama and the model are installed separately. No environment file is required.
+
 ## Requirements
 
-- Node.js 20 or newer and npm
+- Node.js 22 or newer and npm
 - [Ollama](https://ollama.com/download)
 - A local Ollama model (default: `qwen3:4b`)
 - Optional: a running [SearXNG](https://docs.searxng.org/) instance for external research. The default endpoint is `http://127.0.0.1:8080`.
@@ -33,9 +43,8 @@ FORKCAST does not require a paid model API key. If SearXNG is unavailable, analy
 From the repository directory:
 
 ```powershell
-npm install
+npm ci
 ollama pull qwen3:4b
-Copy-Item .env.example .env
 npm run dev
 ```
 
@@ -79,14 +88,14 @@ The production server serves the compiled client and API at <http://127.0.0.1:30
 npm test
 ```
 
-The automated suite uses a fake inference client and covers validation, persistence and recovery, orchestration, agent handoffs, retries, cancellation, research handling, and API routes. A real end-to-end run with Ollama and (optionally) SearXNG is still needed to validate the installed model and local environment.
+The automated suite uses a fake inference client and covers validation, persistence and recovery, orchestration, agent handoffs, retries, cancellation, research handling, and API routes. The [CI workflow](.github/workflows/ci.yml) runs locked installation, tests and the production build on Node.js 22. Hosted execution is pending publication. Automated tests use synthetic fixtures and do not exercise a live model.
 
 ### Manually verify decision integrity
 
 1. Run `npm run dev` and confirm **Settings → Test connection** succeeds with `qwen3:4b`.
 2. Create a fictional startup decision with these context lines: `Starting capital: INR 1,000,000`, `Monthly fixed operating expenses: INR 120,000`, and `Decision horizon: six months`. Put `Minimum ending cash reserve: INR 200,000` and `No additional debt or external funding` on separate constraint lines. Set the objective to `Target monthly revenue by month six: INR 200,000` and enter the AI product, consulting, and hybrid alternatives.
 3. After the Strategist stage, open **Agent workspace** and find **Decision integrity**. Confirm the six-month fixed expenses are INR 720,000, remaining capital is INR 280,000, additional spending capacity is INR 80,000, and month-three remaining capital is INR 640,000. These results come from the inputs and the stated baseline assumptions. Model estimates can vary between runs.
-4. Compare the assessment in **Decision fork map**, **Final report**, the Markdown export, and **Print / Save PDF**. Verify that unknown funding compliance stays visible, that all revised paths have three concrete scenario outcomes, and that any conditional recommendation includes its outstanding checks. In a version 5 report, **Arithmetic checks** shows the claimed and computed results when arithmetic differs. Target restatements and unreconciled measurements appear with their evidence labels. Reopen an older decision from history and confirm its original report is readable.
+4. Compare the assessment in **Decision fork map**, **Final report**, the Markdown export, and **Print / Save PDF**. Verify that unknown funding compliance stays visible, that all revised paths have three scenario rows with validated outcomes or explicit evidence gaps, and that any conditional recommendation includes its outstanding checks. In a version 5 report, **Arithmetic checks** shows the claimed and computed results when arithmetic differs. Target restatements and unreconciled measurements appear with their evidence labels. Reopen an older decision from history and confirm its original report is readable.
 
 ## Architecture and data
 
@@ -97,7 +106,7 @@ The automated suite uses a fake inference client and covers validation, persiste
 - **Persistence:** local JSON store at `data/forkcast.json`, using atomic replacement
 - **Default binding:** `127.0.0.1`
 
-Decision records, stage outputs, settings, and reports are stored locally. Search queries are sent to the configured SearXNG instance; that instance may forward queries to its configured search providers. When research is enabled, the backend also retrieves selected public pages. Do not submit secrets or sensitive personal information in decision prompts.
+Keep the entire data directory, telemetry, checkpoints, environment files, credentials, and private exports out of shared packages. Decision records, stage outputs, settings, and reports are stored locally. Search queries are sent to the configured SearXNG instance; that instance may forward queries to its configured search providers. When research is enabled, the backend also retrieves selected public pages. Do not submit secrets or sensitive personal information in decision prompts.
 
 FORKCAST is designed for one local user. It does not provide authentication, multi-user access control, or a hosted deployment security model. Model-generated scores and scenarios are decision-support estimates, not objective measurements or guaranteed forecasts. External sources can be incomplete, outdated, or wrong.
 

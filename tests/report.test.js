@@ -79,3 +79,31 @@ test('Markdown exports available research and safe source links from saved evide
   assert.match(markdown, /Research brief.*https:\/\/research\.example\/brief.*page retrieved/);
   assert.doesNotMatch(markdown, /javascript:/i);
 });
+
+test('recommendation and Markdown use Judge reasons and isolate conflicting strategy history', () => {
+  const saved = structuredClone(record);
+  const claim = 'This path guarantees the minimum reserve.';
+  saved.report.revisedStrategies[0].rationale = claim;
+  saved.report.requirementTargets = [{ requirementId: 'reserve', label: 'Cash reserve', kind: 'hard',
+    target: 500, unit: 'USD', operator: '>=', month: 3, status: 'unknown', basis: 'realistic' }];
+  saved.report.confidence = { level: 'unavailable', rationale: 'Evidence is incomplete.' };
+  saved.report.recommendation = 'Proceed only after checking the remaining risks.';
+  const before = structuredClone(saved);
+  const { recommendation } = analysisViewData(saved);
+  const md = reportMarkdown(saved);
+  assert.deepEqual(recommendation.reasons, saved.report.reasons);
+  assert.match(recommendation.checks, /1 unknown/);
+  assert.ok(md.includes(recommendation.text) && md.includes(recommendation.checks));
+  assert.ok(md.includes('Why this fits') && md.includes('withheld'));
+  const [summary, history] = md.split('## Revised strategies · Unverified historical agent evidence');
+  assert.ok(!summary.includes(claim) && history.includes(claim));
+  assert.deepEqual(saved, before);
+});
+
+test('historical strategy rationale never replaces missing Judge reasons', () => {
+  const saved = structuredClone(record);
+  saved.report.reasons = [];
+  saved.report.originalStrategies[0].rationale = 'Unsupported forecast.';
+  assert.deepEqual(analysisViewData(saved).recommendation.reasons, []);
+  assert.ok(!reportMarkdown(saved).split('## Original strategies')[0].includes('Unsupported forecast.'));
+});

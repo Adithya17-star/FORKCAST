@@ -16,3 +16,13 @@ FORKCAST-*-Benchmark*.json
 FORKCAST-*-Telemetry.json
 FORKCAST-*-Checkpoints.json
 forkcast.json.invalid-*
+
+# Local release bundles, exports and isolated browser profiles
+/release/
+/.verify-browser-*/
+*.pdf
+*.zip
+*.pem
+*.key
+*.pfx
+.npmrc
