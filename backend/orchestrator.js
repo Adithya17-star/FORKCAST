@@ -15,7 +15,7 @@ import {
 import { agentOutputIssues, authoritativeJudgeIssues, decisionIntegrityIssues, judgeAlternativeScoreIssues, judgeRecommendationIssues, judgeScheduleIssues, rankAnalystEvaluations, scenarioDetailDiagnostics, schemaOutputIssues, workflowOutputIssues } from './validation.js';
 import { OllamaError } from './ollama.js';
 import { eligibleRecommendationIds, evaluateDecision, judgeComplianceIssues, partialJudgeSummary, insufficientJudge } from './decision-integrity.js';
-import { judgeActionIssues, judgeRequirementNarrativeIssues, judgeRequirementTargets, requirementVerificationAction } from './judge-requirements.js';
+import { isolateJudgeNarrative, judgeActionIssues, judgeRequirementNarrativeIssues, judgeRequirementTargets, requirementVerificationAction } from './judge-requirements.js';
 import { narrativeMeasurements, reconcileProjections } from './projection-evidence.js';
 import { cashFlowPrompt, cashMovements, hasCashFlowScope } from './cash-flow.js';
 import { completeDisagreement, scenarioActivityCatalog, scenarioComparisonInputs, scenarioConsistencyDiagnostics, scenarioStrategyRepairs, scenarioValidationVersion, scenarioOverview, omitEvidence } from './scenario-consistency.js';
@@ -1628,7 +1628,14 @@ export class DecisionOrchestrator {
       }));
     } catch { /* Prompt-size diagnostics must never interrupt inference. */ }
     const providerSchema = inferenceBase.rowSchema ?? schema;
-    const normalize = (value) => inferenceBase.rowSchema ? scenarioRows(value, component) : value;
+    const normalize = (value, repaired = false) => {
+      if (inferenceBase.rowSchema) return scenarioRows(value, component);
+      if (!inferenceBase.isolateNarrative || schemaOutputIssues(schema, value).length) return value;
+      const isolated = inferenceBase.isolateNarrative(component, value);
+      if (isolated === value || validate(isolated).length) return value;
+      job.trace?.repair(repaired ? 'full-response' : 'judge-fields', 'partial');
+      return isolated;
+    };
     let output = normalize(await call(prompt, `${componentPhase}-initial`, providerSchema));
     if (inferenceBase.signal?.aborted) throw abortError();
     const scenarioDiagnostics = inferenceBase.scenarioDiagnostics;
@@ -1676,7 +1683,7 @@ export class DecisionOrchestrator {
           issues = validate(output);
         }
       } else {
-        output = normalize(repaired);
+        output = normalize(repaired, true);
         issues = scenarioDiagnostics ? validate(output) : validateAfterRepair(output);
       }
       if (scenarioDiagnostics && issues.length) {
@@ -1997,6 +2004,18 @@ export class DecisionOrchestrator {
     ] : [];
     const requirementTargets = authoritative ? judgeRequirementTargets(selectedAssessment, selection.recommendedStrategyId) : [];
 
+    // Selection and mandatory override reasoning must stand on their own. Subsequent
+    // narrative components may lose individual factual claims, never IDs or checks.
+    if (job.record.integrityVersion >= 7) {
+      inferenceBase = { ...inferenceBase,
+        checkpointDependencies: [...inferenceBase.checkpointDependencies, 'judge-fields-v1'],
+        isolateNarrative: (component, value) => isolateJudgeNarrative(component, value, (fragment) => [
+          ...narrativeIssues(fragment),
+          ...(fragment.riskAnalysis ? judgeScheduleIssues(fragment, selectedStrategy) : []),
+        ], selectedAssessment.requirements),
+      };
+    }
+
     const summarySchema = judgeSummarySchema();
     const summaryPrompt = judgePrompt('Judge · Executive Summary and Recommendation',
       'Return exactly one JSON object with exactly two properties: executiveSummary and recommendation. BOTH values MUST be plain JSON strings, never objects, arrays, or nested structures. Format: {"executiveSummary":"...","recommendation":"..."}. executiveSummary: 1–2 concise sentences synthesizing the decision and evidence. recommendation: 1–2 concise sentences naming the selected strategy and explaining its direction. If the integrity assessment marks this path conditional, disclose the violations and required verification or revisions. Do not claim compliance for unknown outcomes. Do not include extra keys or unsupported facts.' + requirementRule, {
@@ -2061,10 +2080,9 @@ export class DecisionOrchestrator {
       };
     });
     const riskPrompt = judgePrompt('Judge · Risk Register',
-      'Return only the three or four most material grounded riskAnalysis entries for the selected strategy. Preserve the selected strategy’s actual numeric schedule exactly. Do not invent numeric hours, days, or frequencies absent from the selected strategy, and do not borrow schedules from alternative strategies or their challenge resolutions. Give each risk a severity and practical mitigation. Honor mitigationStatus and label any remaining work. Use only supplied numerical evidence, including the applicable month and unit.' + requirementRule, {
+      'Return up to three concise qualitative riskAnalysis entries grounded in the selected strategy. Omit unsupported risks. Leave all amounts and compliance conclusions to ForkCast. Preserve the selected strategy’s actual numeric schedule exactly. Do not invent numeric hours, days, or frequencies absent from the selected strategy, and do not borrow schedules from alternative strategies or their challenge resolutions. Give each risk a severity and practical mitigation. Honor mitigationStatus and label any remaining work. Describe the event and how to mitigate it.' + requirementRule, {
         recommendedStrategyId: selection.recommendedStrategyId,
         authoritativeSelectedStrategyScheduleEvidence: selectedScheduleEvidence,
-        selectedMeasurements: assessment?.strategies.find((item) => item.strategyId === selection.recommendedStrategyId)?.estimates,
         challengeResolutions: riskEvidence,
         fragilityFactors: snippets(outputs.simulator.fragilityFactors, 5, 120),
         scenarioWarnings: comparableScenarios.map((scenario) => {
@@ -2130,8 +2148,15 @@ export class DecisionOrchestrator {
       return { actionPlan: retained.length ? retained : [verificationStep] };
     } : undefined;
     const actions = await this.inferComponent(job, 'judge', 'actions', actionPrompt, actionSchema,
-      judgeComponentBudget('actions', settings.style, revisedIds.length), inferenceBase, actionIssues, actionIssues, safeActions);
-    const actionPlan = actions.actionPlan.map((item) => item === verificationStep ? { ...item, source: 'requirement_check' } : item);
+      judgeComponentBudget('actions', settings.style, revisedIds.length), {
+        ...inferenceBase,
+        isolateNarrative: (_, value) => safeActions && actionIssues(value).length ? safeActions(value) : value,
+      }, actionIssues, actionIssues, safeActions);
+    const actionPlan = actions.actionPlan.map((item) => {
+      const verification = verificationStep && item.action === verificationStep.action &&
+        item.timeframe === verificationStep.timeframe && item.requirementId === verificationStep.requirementId;
+      return verification ? { ...item, source: 'requirement_check' } : item;
+    });
     if (verificationStep && !actionPlan.some((item) => item.requirementId)) {
       actionPlan.push({ ...verificationStep, source: 'requirement_check' });
     }
@@ -2306,16 +2331,8 @@ export class DecisionOrchestrator {
         if (issues.length) throw new OllamaError(`${agent.name} could not produce a valid structured response. ${issues.slice(0, 4).join('; ')}`, 'AGENT_VALIDATION', 502);
         job.trace?.finishComponent();
         if (controller.signal.aborted || this.jobs.get(job.id) !== job) throw abortError();
-        if (stage === 'judge' && output.recommendedStrategyId && output.riskAnalysis.length === 0 && outputs.devilsAdvocate.challenges.length) {
-          output = {
-            ...output,
-            riskAnalysis: outputs.devilsAdvocate.challenges.slice(0, 3).map((challenge) => ({
-              risk: `Devil’s Advocate — ${unverifiedChallenge(record.assessment, challenge.challengeId) ? `${challenge.challengeId} is an unverified stress hypothesis.` : challenge.failureCondition}`,
-              severity: 'unspecified',
-              mitigation: unverifiedChallenge(record.assessment, challenge.challengeId) ? 'Verify the inputs and calculation before acting on the hypothesis.' : challenge.mitigation,
-            })),
-          };
-          stageNotes.push('Risk items were carried forward from Devil’s Advocate because the Orchestrator returned an empty risk register. Severity is unassessed.');
+        if (stage === 'judge' && output.recommendedStrategyId && !output.riskAnalysis.length) {
+          stageNotes.push('No validated Judge risk entries were available. Review the recorded challenges separately.');
         }
         outputs[stage] = output;
         if (stage === 'simulator') record.scenarioValidationVersion = scenarioValidationVersion;

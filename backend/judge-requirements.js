@@ -119,3 +119,56 @@ export function judgeActionIssues(actions, targets) {
   }
   return issues;
 }
+
+// The caller checks the complete component schema first. Never detach a claim
+// from its strategy ID or turn a disputed quantity into a qualitative success.
+export function isolateJudgeNarrative(component, value, issues, requirements) {
+  const result = structuredClone(value);
+  let changed = false;
+  function clean(text, label, project = (sentence) => ({ reasons: [sentence] })) {
+    const unsafe = (sentence) => {
+      const prose = sentence.replace(measurementPeriod, '');
+      return issues(project(sentence)).length > 0 || currencyValues(sentence, true).length > 0 ||
+        currencyAmount.test(sentence) ||
+        (referencedRequirements(sentence, requirements).length > 0 && /\d/.test(prose));
+    };
+    if (!unsafe(text)) return text;
+    changed = true;
+    // Keep independent sentences only. Never split a condition from its consequence at a comma.
+    const kept = text.split(/(?<=[.!?])\s+/).filter((part) =>
+      !unsafe(part) && !/^(?:this|that|it|therefore|thus|these|those|consequently)\b/i.test(part.trim()));
+    const retained = kept.join(' ').trim();
+    return retained && !unsafe(retained) ? retained : label + ' unavailable after validation.';
+  }
+
+  switch (component) {
+    case 'risks':
+      for (const row of result.riskAnalysis) {
+        row.risk = clean(row.risk, 'Risk description', (risk) => ({ riskAnalysis: [{ risk }] }));
+        if (row.risk === 'Risk description unavailable after validation.') row.severity = 'unspecified';
+        row.mitigation = clean(row.mitigation, 'Mitigation', (mitigation) => ({ riskAnalysis: [{ mitigation }] }));
+      }
+      break;
+    case 'alternatives':
+      for (const row of result.alternatives) {
+        row.whyNot = clean(row.whyNot, 'Alternative explanation', (whyNot) => ({ alternatives: [{ ...row, whyNot }] }));
+      }
+      break;
+    case 'disagreements':
+      for (const row of result.agentDisagreements) row.resolution = clean(row.resolution, 'Disagreement explanation');
+      break;
+    case 'assumptions':
+      result.assumptions = result.assumptions.map((text) => clean(text, 'Assumption'));
+      result.uncertainties = result.uncertainties.map((text) => clean(text, 'Uncertainty'));
+      break;
+    case 'summary':
+      result.executiveSummary = clean(result.executiveSummary, 'Executive summary');
+      result.recommendation = clean(result.recommendation, 'Recommendation rationale', (recommendation) => ({ recommendation }));
+      break;
+    case 'confidence-reasons':
+      result.reasons = result.reasons.map((text) => clean(text, 'Supporting reason'));
+      result.confidence.rationale = clean(result.confidence.rationale, 'Rating rationale');
+      break;
+  }
+  return changed ? result : value;
+}

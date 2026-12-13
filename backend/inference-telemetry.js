@@ -12,7 +12,7 @@ const failures = new Set([
   'AGENT_VALIDATION', 'REPORT_VALIDATION', 'UNEXPECTED_ERROR',
 ]);
 const stops = new Set(['stop', 'length', 'tool_calls', 'load', 'unload']);
-const repairTypes = new Set(['outcome-only', 'scenario-fields', 'strategy-rows', 'full-response']);
+const repairTypes = new Set(['judge-fields', 'outcome-only', 'scenario-fields', 'strategy-rows', 'full-response']);
 const repairOutcomes = new Set(['succeeded', 'failed', 'fallback-used', 'partial', 'cancelled', 'interrupted']);
 const scenarioIssueCodes = new Set(['structure', 'outcome-detail', 'missing-detail', 'foreign-activity', 'shared-activity',
   'repeated-outcome', 'unchanged-driver', 'unsupported-ranking', 'measurement']);

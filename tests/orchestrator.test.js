@@ -1164,7 +1164,8 @@ test('an exhausted realistic outcome stays unavailable across Judge, persistence
   const saved = await store.getDecision(record.id);
   assert.equal(saved.status, 'completed', saved.error);
   assert.equal(phases.filter((phase) => phase.includes('strategy-row-')).length, 1);
-  assert.ok(phases.includes('judge-alternatives-semantic-repair'));
+  assert.ok(!phases.includes('judge-alternatives-semantic-repair'));
+  assert.match(saved.report.alternatives[0].whyNot, /unavailable after validation/);
   assert.ok(!phases.some((phase) => /^judge-(summary|confidence-reasons)-/.test(phase)));
   const [missing, preserved] = saved.report.scenarioAnalysis.scenarios[1].strategyOutcomes;
   assert.equal(missing.outcome, undefined);
@@ -1419,7 +1420,8 @@ test('semantic repairs stay bounded and corrected evidence reaches the persisted
   assert.match(saved.report.executiveSummary, /provisional/);
   assert.equal(saved.report.alternatives[0].whyNot, correction);
   assert.equal(saved.report.alternatives[0].whyNot, saved.stages.judge.output.alternatives[0].whyNot);
-  assert.ok(job.events.some((event) => event.repairAttempt && event.validationErrors?.some((issue) => /incorrect arithmetic/.test(issue))));
+  assert.match(saved.report.riskAnalysis[0].risk, /unavailable after validation/);
+  assert.equal(saved.report.riskAnalysis[0].severity, 'unspecified');
   assert.ok(saved.report.riskAnalysis.every(({ risk }) => !risk.includes('= INR 280,000')));
   assert.match(reportMarkdown(saved), /Analyst score of 65\/100 is lower/);
   assert.doesNotMatch(reportMarkdown(saved), /Analyst score of 65\/100 is higher/);
@@ -1507,7 +1509,7 @@ test('Judge risk and action requests share selected-strategy schedule evidence a
   const actionRepairPrompt = calls.find((call) => call.phase === 'judge-actions-semantic-repair')?.prompt;
 
   assert.equal(saved.status, 'completed', saved.error);
-  assert.ok(riskRepairPrompt?.includes('riskAnalysis[0].mitigation includes an unverified numeric schedule'));
+  assert.equal(riskRepairPrompt, undefined);
   assert.ok(actionRepairPrompt?.includes('actionPlan[0].action includes an unverified numeric schedule'));
   for (const prompt of [initialRiskPrompt, initialActionPrompt]) {
     assert.ok(prompt.includes('authoritativeSelectedStrategyScheduleEvidence'));
@@ -1517,7 +1519,8 @@ test('Judge risk and action requests share selected-strategy schedule evidence a
     assert.ok(prompt.includes('do not borrow schedules from alternative strategies'));
     assert.equal(prompt.includes(alternativeSchedule), false, 'alternative schedule text must not be passed to these components');
   }
-  assert.match(saved.stages.judge.output.riskAnalysis[0].mitigation, /4 hours\/week.*2 hours\/week/);
+  assert.equal(saved.stages.judge.output.riskAnalysis[0].risk, 'The workload may become uneven.');
+  assert.match(saved.stages.judge.output.riskAnalysis[0].mitigation, /unavailable after validation/);
   assert.match(saved.stages.judge.output.actionPlan[0].action, /4 hours\/week.*2 hours\/week/);
 });
 
@@ -1691,6 +1694,112 @@ test('malformed and truncated Judge summary responses fail without persisting a 
   }
 });
 
+test('Judge isolates rejected prose even after a structural retry and preserves required identities', async (t) => {
+  const store = await createStore(t);
+  const values = structuredClone(outputs);
+  const claim = 'This option meets all hard constraints.';
+  values[3].recommendedStrategyId = 'option-b';
+  const judge = values[5];
+  judge.agentDisagreements = [{ stage: 'revision', preferredStrategyIds: ['option-b'], resolution: claim }];
+  judge.executiveSummary = 'A limited pilot allows review. ' + claim;
+  judge.confidence.rationale = claim;
+  judge.reasons.push(claim);
+  judge.riskAnalysis = [{ risk: claim, severity: 'high', mitigation: 'The target is INR 999,999.' }];
+  const phases = [];
+  const runner = new DecisionOrchestrator({ store, ollama: { chatJSON: async (_, options) => {
+    phases.push(options.phase);
+    if (options.phase === 'judge-risks-initial') return { riskAnalysis: 'wrong shape' };
+    return outputForStage(options, values);
+  } } });
+  const record = await runner.start({ title: 'Judge gaps', question: 'Which option should we trial?' });
+  await waitFor(runner.jobs.get(record.id));
+  const saved = await store.getDecision(record.id);
+  assert.equal(saved.status, 'completed', saved.error);
+  assert.deepEqual(phases.filter((p) => p.startsWith('judge-') && p.includes('semantic-repair')), ['judge-risks-semantic-repair']);
+  assert.deepEqual(saved.report.riskAnalysis, [{ risk: 'Risk description unavailable after validation.',
+    severity: 'unspecified', mitigation: 'Mitigation unavailable after validation.' }]);
+  assert.equal(saved.report.executiveSummary, 'A limited pilot allows review.');
+  assert.match(saved.report.confidence.rationale, /unavailable after validation/);
+  assert.deepEqual(saved.report.reasons.slice(0, 2), outputs[5].reasons);
+  assert.deepEqual(saved.report.agentDisagreements[0].preferredStrategyIds, ['option-b']);
+  assert.match(saved.report.agentDisagreements[0].resolution, /unavailable after validation/);
+  assert.doesNotMatch(reportMarkdown(saved), /999,999|meets all hard constraints/);
+  assert.deepEqual(decisionIntegrityIssues(saved), []);
+});
+
+test('Run 7 Judge-only retry isolates financial prose, preserves five stages and reloads the conditional report', async (t) => {
+  const store = await createStore(t);
+  const telemetry = await new InferenceTelemetryStore(store.directory).init();
+  const phases = [];
+  let retry = false;
+  const good = { risk: 'Supplier delays interrupt production.', severity: 'medium', mitigation: 'Qualify a second supplier.' };
+  const claim = 'The strategy meets the required cash reserve.';
+  const runner = new DecisionOrchestrator({ store, telemetry, ollama: { chatJSON: async (_, options) => {
+    phases.push(options.phase);
+    const result = outputForStage(options);
+    if (options.phase === 'simulator-pessimistic-initial') {
+      result.strategyOutcomes[0].outcome = outputs[4].scenarios[1].strategyOutcomes[0].outcome;
+    }
+    if (options.phase === 'judge-risks-initial') {
+      if (!retry) throw new OllamaError('Fixture interruption', 'OLLAMA_TRUNCATED', 502);
+      result.riskAnalysis = [
+        good,
+        { risk: 'Collections may slip. ' + claim, severity: 'high', mitigation: 'Verify payment dates. The target is INR 999,999.' },
+        { risk: 'Renewals could stall.', severity: 'medium', mitigation: claim },
+      ];
+    }
+    if (options.phase === 'judge-assumptions-initial') {
+      result.assumptions = ['Client demand remains stable.', claim];
+      result.uncertainties = ['Projected cash is INR 888,888.'];
+    }
+    return result;
+  } } });
+  const record = await runner.start({ title: 'Review operating risk', question: 'Which approach preserves flexibility?',
+    measures: { requirements: [{ id: 'reserve', label: 'Ending reserve', metric: 'cash_reserve', kind: 'hard',
+      operator: '>=', month: 6, unit: 'INR', value: 200000 }] } });
+  await waitFor(runner.jobs.get(record.id));
+  const failed = await store.getDecision(record.id);
+  assert.equal(failed.stages.judge.status, 'failed');
+  assert.ok(failed.assessment.scenarioGaps.length);
+  const prior = structuredClone(failed.stages);
+  delete prior.judge;
+  assert.equal(Object.keys(prior).length, 5);
+  retry = true;
+  phases.length = 0;
+  await runner.retryFailedStage(record.id);
+  await waitFor(runner.jobs.get(record.id));
+  await telemetry.flush();
+  const saved = await store.getDecision(record.id);
+  assert.equal(saved.status, 'completed', saved.error);
+  assert.ok(phases.every((phase) => phase.startsWith('judge-') && !phase.includes('semantic-repair')));
+  assert.equal(phases.filter((phase) => phase.startsWith('judge-risks')).length, 1);
+  const risks = telemetry.forDecision(record.id).at(-1).stages.at(-1).components.find((item) => item.component === 'risks');
+  assert.deepEqual([risks.repairType, risks.repairOutcome], ['judge-fields', 'partial']);
+  for (const [key, stage] of Object.entries(prior)) {
+    assert.equal(stage.status, 'completed');
+    assert.deepEqual(saved.stages[key], stage);
+    assert.deepEqual(saved.runHistory.at(-1).stages[key], stage);
+  }
+  const reopened = await (await testStore(store.directory).init()).getDecision(record.id);
+  assert.deepEqual(reopened.report, saved.report);
+  assert.deepEqual(decisionIntegrityIssues(reopened), []);
+  const { report } = reopened;
+  assert.deepEqual(report.riskAnalysis[0], good);
+  assert.deepEqual(report.riskAnalysis[1], { risk: 'Collections may slip.', severity: 'high', mitigation: 'Verify payment dates.' });
+  assert.match(report.riskAnalysis[2].mitigation, /unavailable after validation/);
+  assert.equal(report.assumptions[0], 'Client demand remains stable.');
+  assert.equal(report.requirementTargets[0].status, 'unknown');
+  assert.equal(report.confidence.level, 'unavailable');
+  assert.equal(report.confidence.score, undefined);
+  assert.equal(reopened.assessment.recommendation.status, 'conditional');
+  const markdown = reportMarkdown(reopened);
+  assert.ok(markdown.includes(analysisViewData(reopened).judgePlan.requirementSummary));
+  assert.match(markdown, /1 unknown/);
+  assert.match(markdown, /Supplier delays interrupt production/);
+  assert.match(markdown, /200,000 INR/);
+  assert.doesNotMatch(markdown + JSON.stringify(report), /999,999|888,888|meets the required cash reserve/);
+});
+
 test('retry from a failed final-stage summary preserves the first five outputs and completes the same decision', async (t) => {
   const store = await createStore(t);
   const requests = [];
@@ -1766,11 +1875,12 @@ test('agents execute in sequence, pass earlier outputs, and persist the final re
   assert.equal(saved.report.challengeResolutions[0].mitigation, outputs[2].challenges[0].mitigation);
   assert.deepEqual(saved.stages.devilsAdvocate.output.challenges.map((item) => item.challengeId), ['challenge-01', 'challenge-02']);
   assert.ok(saved.report.scenarioAnalysis.scenarios.every((scenario) => scenario.strategyOutcomes.length === 2));
-  assert.equal(saved.report.riskAnalysis[0].severity, 'unspecified');
+  assert.deepEqual(saved.report.riskAnalysis, []);
+  assert.match(reportMarkdown(saved), /No validated Judge risk entries/);
   assert.equal(validateAgentOutput('report', saved.report), true);
   assert.ok(['strategist', 'analyst', 'devilsAdvocate', 'revision', 'simulator', 'judge'].every((stage) =>
     Date.parse(saved.stages[stage].startedAt) <= Date.parse(saved.stages[stage].completedAt)));
-  assert.match(saved.stages.judge.notes[0], /carried forward from Devil/);
+  assert.match(saved.stages.judge.notes[0], /No validated Judge risk entries/);
   assert.equal(prompts.length, 20);
   assert.match(prompts[1], /initialStrategy/);
   assert.match(prompts[2], /Stress-test only the supplied strategies/);
@@ -2633,7 +2743,7 @@ test('Judge repairs an override claim and substitutes a requirement-linked verif
   await waitFor(orchestrator.jobs.get(record.id));
   const saved = await store.getDecision(record.id);
   assert.equal(saved.status, 'completed', saved.error);
-  assert.deepEqual(phases, ['judge-selection-initial', 'judge-selection-semantic-repair', 'judge-actions-initial', 'judge-actions-semantic-repair']);
+  assert.deepEqual(phases, ['judge-selection-initial', 'judge-selection-semantic-repair', 'judge-actions-initial']);
   assert.equal(saved.assessment.noFullyCompliant, true);
   assert.equal(saved.assessment.recommendation.status, 'conditional');
   assert.equal(saved.report.analystScoreReview.overrideReason, validOverride);
@@ -2650,6 +2760,8 @@ test('Judge repairs an override claim and substitutes a requirement-linked verif
   const { judgePlan } = analysisViewData(saved);
   const liveView = analysisViewData({ ...saved, report: null });
   assert.deepEqual(liveView.judgePlan, judgePlan);
+  assert.match(judgePlan.requirementSummary, /1 violated/);
+  assert.ok(reportMarkdown(saved).includes(judgePlan.requirementSummary));
   assert.equal(judgePlan.actions[1].target, judgePlan.targets[0]);
   assert.ok(reportMarkdown(saved).includes(judgePlan.targets[0].text));
   assert.match(reportMarkdown(saved), /Application verification step/);

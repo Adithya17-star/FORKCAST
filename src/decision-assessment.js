@@ -47,11 +47,16 @@ export function judgePlanViewData(judge, simulation) {
       text: `${row.label} · ${row.kind === 'hard' ? 'Required target' : 'Objective target'} ${row.operator} ${quantity(row.target, row.unit)}${month(row.month)} · ${basis} ${quantity(row.assessedValue, row.unit)}${margin} · ${statuses[row.status]}`,
     };
   });
+  const counts = { satisfied: 0, violated: 0, unknown: 0 };
+  for (const row of targets) counts[Object.hasOwn(counts, row.status) ? row.status : 'unknown']++;
+  const requirementSummary = targets.length
+    ? `Recorded checks for the selected strategy · ${counts.violated} violated · ${counts.unknown} unknown · ${counts.satisfied} satisfied on the recorded basis. See the action plan for targets and projections.`
+    : null;
   const targetsById = new Map(targets.map((row) => [row.id, row]));
   const realistic = simulation?.scenarios?.find((scenario) => scenario.type === 'realistic');
   const warnings = judge?.requirementTargets && realistic?.strategyOutcomes?.find((item) => item.strategyId === judge.recommendedStrategyId)?.earlyWarnings;
   return {
-    targets,
+    targets, requirementSummary,
     actions: (judge?.actionPlan ?? []).map((item) => ({
       ...item,
       scheduleLabel: item.source === 'requirement_check' ? `${item.timeframe} · Application verification step` : item.timeframe,
